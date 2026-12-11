@@ -26,13 +26,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (all features, deny warnings)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test --all-features
+        run: cargo test --workspace --all-features
+
+      - name: Build docs (deny warnings)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --lib
 
       - name: Build without default features
-        run: cargo build --no-default-features
+        run: cargo build -p bili --no-default-features
 
   msrv:
     name: MSRV (1.91)
@@ -46,7 +49,48 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check library and CLI on MSRV
-        run: cargo check --all-targets --all-features
+        run: cargo check --workspace --all-targets --all-features
+
+  platforms:
+    name: build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace (non-Linux)
+        run: cargo check --workspace --all-targets --all-features
+
+  tls:
+    name: tls: ${{ matrix.tls }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tls:
+          - rustls
+          - rustls-no-provider
+          - native-tls
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check selected TLS backend
+        run: cargo check -p bili --no-default-features --features "video,${{ matrix.tls }}"
 
   features:
     name: feature: ${{ matrix.feature }}
@@ -57,7 +101,6 @@ jobs:
         feature:
           - action
           - audio
-          - cli
           - comment
           - danmaku
           - fav
@@ -76,4 +119,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check feature in isolation
-        run: cargo check --no-default-features --features "${{ matrix.feature }}"
+        run: cargo clippy -p bili --no-default-features --features "${{ matrix.feature }}" -- -D warnings

@@ -1,18 +1,82 @@
 //! Request transport: query/form building, WBI signing, retries, and the
 //! `get` / `post` entry points.
 
-use super::{BiliClient, BiliResponse, FormData, Params, is_wbi_failure};
+use super::{ApiTransport, BiliResponse, FormData, Params, is_wbi_failure};
+use crate::device;
 use crate::error::BiliError;
 use crate::wbi::{WbiCache, signed_params_with_mixin};
 use reqwest::RequestBuilder;
-use reqwest::header::COOKIE;
+use reqwest::header::{COOKIE, ORIGIN, REFERER};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
-impl BiliClient {
+/// Encode `params` into `url`'s query string using the same percent-encoding
+/// that WBI signs.
+///
+/// `reqwest`'s `.query()` uses `application/x-www-form-urlencoded`, which turns
+/// spaces into `+`; that would not match the `%20` used when computing `w_rid`.
+fn build_url(url: &str, params: &Params) -> Result<reqwest::Url, BiliError> {
+    let mut parsed = reqwest::Url::parse(url).map_err(|e| BiliError::Parse(e.to_string()))?;
+    let query = params.to_query_string();
+    if !query.is_empty() {
+        let full = match parsed.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&{query}"),
+            _ => query,
+        };
+        parsed.set_query(Some(&full));
+    }
+    Ok(parsed)
+}
+
+/// Pick the browser headers for a Bilibili host.
+///
+/// The default client headers use `www.bilibili.com` everywhere, but the web
+/// client sends a different `Referer` / `Origin` for the space, search,
+/// passport and live pages. Those combos are part of the risk-control score, so
+/// overwrite the defaults per request.
+fn endpoint_headers(url: &reqwest::Url) -> (&'static str, &'static str) {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = url.path();
+    if host == "api.live.bilibili.com" || host == "live.bilibili.com" {
+        ("https://live.bilibili.com/", "https://live.bilibili.com")
+    } else if host == "passport.bilibili.com" || host == "passport.biligame.com" {
+        (
+            "https://passport.bilibili.com/login",
+            "https://passport.bilibili.com",
+        )
+    } else if host.ends_with("search.bilibili.com") || path.contains("/wbi/search/") {
+        (
+            "https://search.bilibili.com/",
+            "https://search.bilibili.com",
+        )
+    } else if path.starts_with("/x/space/") {
+        ("https://space.bilibili.com/", "https://space.bilibili.com")
+    } else {
+        ("https://www.bilibili.com/", "https://www.bilibili.com")
+    }
+}
+
+/// Attach the per-host `Referer` / `Origin` chosen by [`endpoint_headers`].
+fn apply_endpoint_headers(req: RequestBuilder, url: &reqwest::Url) -> RequestBuilder {
+    let (referer, origin) = endpoint_headers(url);
+    req.header(REFERER, referer).header(ORIGIN, origin)
+}
+
+/// Business codes worth retrying: request frequency limits and IP bans.
+///
+/// `-352` (WBI failure) is handled by the WBI layer, which refreshes the key
+/// instead of replaying the same signature.
+fn is_rate_limit_code(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("code").and_then(serde_json::Value::as_i64),
+        Some(-799 | -509 | -412)
+    )
+}
+
+impl ApiTransport {
     #[allow(dead_code)] // only used by feature-gated WBI endpoints
     async fn try_wbi_cache(&self) -> Option<String> {
-        let cache = self.inner.wbi_cache.read().await;
+        let cache = self.wbi_cache.read().await;
         cache
             .as_ref()
             .filter(|c| c.is_valid())
@@ -54,12 +118,12 @@ impl BiliClient {
             .and_then(|s| s.split('.').next())
             .ok_or_else(|| BiliError::Parse("invalid sub_url format".into()))?;
 
-        let cache = WbiCache::with_ttl(img_key, sub_key, self.inner.wbi_ttl);
+        let cache = WbiCache::with_ttl(img_key, sub_key, self.wbi_ttl)?;
         let mixin_key = cache.mixin_key.clone();
 
         // Double-check: another task may have refreshed the cache while we
         // were fetching. Prefer whichever value is already there.
-        let mut guard = self.inner.wbi_cache.write().await;
+        let mut guard = self.wbi_cache.write().await;
         if let Some(ref existing) = *guard
             && existing.is_valid()
         {
@@ -76,7 +140,6 @@ impl BiliClient {
         url: &reqwest::Url,
     ) -> Result<RequestBuilder, BiliError> {
         let cookie_header = self
-            .inner
             .cookie_store
             .lock()
             .map_err(|_| BiliError::CookieBuild("cookie store lock poisoned".into()))?
@@ -103,17 +166,17 @@ impl BiliClient {
         F: Fn() -> RequestBuilder,
     {
         let parsed = reqwest::Url::parse(url).map_err(|e| BiliError::Parse(e.to_string()))?;
-        let max_attempts = if retryable { 3 } else { 1 };
+        let max_attempts: u32 = if retryable { 3 } else { 1 };
         let mut delay = Duration::from_millis(100);
         for attempt in 0..max_attempts {
-            let req = self.with_cookie(build(), &parsed)?;
+            let req = apply_endpoint_headers(self.with_cookie(build(), &parsed)?, &parsed);
             match req.send().await {
                 Ok(resp) => {
                     // Auto-export Set-Cookie from the response URL's domain.
                     {
                         let headers = resp.headers().clone();
                         let response_url = resp.url().clone();
-                        if let Ok(mut store) = self.inner.cookie_store.lock() {
+                        if let Ok(mut store) = self.cookie_store.lock() {
                             store.update_from_response(&response_url, &headers);
                         }
                     }
@@ -157,12 +220,16 @@ impl BiliClient {
                 Err(e) => return Err(e.into()),
             }
         }
-        unreachable!()
+        // The loop always returns; this is a defensive fallback rather than a
+        // panic if the retry bounds are ever changed.
+        Err(BiliError::RetryExhausted {
+            attempts: max_attempts,
+        })
     }
 
     #[allow(dead_code)] // only used by feature-gated WBI endpoints
     async fn invalidate_wbi_cache(&self) {
-        *self.inner.wbi_cache.write().await = None;
+        *self.wbi_cache.write().await = None;
     }
 
     #[allow(dead_code)] // only used by feature-gated WBI endpoints
@@ -184,7 +251,7 @@ impl BiliClient {
             }
             return Ok(raw);
         }
-        unreachable!()
+        Err(BiliError::RetryExhausted { attempts: 2 })
     }
 
     #[allow(dead_code)] // only used by feature-gated WBI endpoints
@@ -200,45 +267,95 @@ impl BiliClient {
         Ok(serde_json::from_value(raw)?)
     }
 
+    /// WBI-signed GET with the `dm_img_*` fingerprint params appended.
+    #[allow(dead_code)] // only used by feature-gated WBI endpoints
+    pub(crate) async fn wbi_get_dm<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        params: Params,
+    ) -> Result<BiliResponse<T>, BiliError> {
+        self.wbi_get(url, params.append(device::dm_img_params()))
+            .await
+    }
+
+    /// WBI-signed GET returning the raw body (protobuf danmaku segments).
+    #[allow(dead_code)] // only used by feature-gated WBI endpoints
+    pub(crate) async fn wbi_get_bytes(
+        &self,
+        url: &str,
+        params: Params,
+    ) -> Result<Vec<u8>, BiliError> {
+        let mut mixin_key = self.get_wbi_keys().await?;
+        for attempt in 0..2 {
+            let signed = signed_params_with_mixin(&params, &mixin_key);
+            let signed_url = build_url(url, &signed)?;
+            match self.get_bytes(signed_url.as_str()).await {
+                Ok(bytes) => {
+                    // A stale key can come back as HTTP 200 + a JSON error body.
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        && is_wbi_failure(&value)
+                    {
+                        if attempt == 0 {
+                            self.invalidate_wbi_cache().await;
+                            mixin_key = self.get_wbi_keys().await?;
+                            continue;
+                        }
+                        return Err(BiliError::RateLimited);
+                    }
+                    return Ok(bytes);
+                }
+                Err(BiliError::RateLimited) if attempt == 0 => {
+                    self.invalidate_wbi_cache().await;
+                    mixin_key = self.get_wbi_keys().await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(BiliError::RetryExhausted { attempts: 2 })
+    }
+
     pub async fn get<T: DeserializeOwned>(
         &self,
         url: &str,
         params: Params,
     ) -> Result<BiliResponse<T>, BiliError> {
-        let resp = self
-            .send_retry(
-                url,
-                || self.inner.http.get(url).query(&params.as_query()),
-                true,
-            )
-            .await?;
-        Ok(resp.json().await?)
+        let raw = self.get_raw(url, params).await?;
+        Ok(serde_json::from_value(raw)?)
     }
 
     pub async fn get_raw(&self, url: &str, params: Params) -> Result<serde_json::Value, BiliError> {
-        let resp = self
-            .send_retry(
-                url,
-                || self.inner.http.get(url).query(&params.as_query()),
-                true,
-            )
-            .await?;
-        Ok(resp.json().await?)
+        let url = build_url(url, &params)?;
+        let mut delay = Duration::from_secs(1);
+        for attempt in 0..3 {
+            let resp = self
+                .send_retry(url.as_str(), || self.http.get(url.clone()), true)
+                .await?;
+            let raw: serde_json::Value = resp.json().await?;
+            // `-799` / `-509` / `-412` are IP-level rate limits; back off like
+            // the web client instead of surfacing them immediately.
+            if attempt < 2 && is_rate_limit_code(&raw) {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+                continue;
+            }
+            return Ok(raw);
+        }
+        Err(BiliError::RetryExhausted { attempts: 3 })
     }
 
     /// Fetch a URL and return the body as text.
     ///
     /// Used by endpoints that are gated behind a token scraped out of an HTML
     /// page rather than served by the JSON API (see `live::LiveClient`).
+    #[cfg(feature = "live")]
     pub(crate) async fn get_text(&self, url: &str, params: Params) -> Result<String, BiliError> {
+        let url = build_url(url, &params)?;
         let resp = self
             .send_retry(
-                url,
+                url.as_str(),
                 || {
-                    self.inner
-                        .http
-                        .get(url)
-                        .query(&params.as_query())
+                    self.http
+                        .get(url.clone())
                         .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
                 },
                 true,
@@ -254,31 +371,24 @@ impl BiliClient {
         params: Params,
         form: &FormData,
     ) -> Result<serde_json::Value, BiliError> {
-        let mut mixin_key = self.get_wbi_keys().await?;
-        for attempt in 0..2 {
-            let signed = signed_params_with_mixin(&params, &mixin_key);
-            let resp = self
-                .send_retry(
-                    url,
-                    || {
-                        self.inner
-                            .http
-                            .post(url)
-                            .query(&signed.as_query())
-                            .form(form)
-                    },
-                    false,
-                )
-                .await?;
-            let raw: serde_json::Value = resp.json().await?;
-            if attempt == 0 && is_wbi_failure(&raw) {
-                self.invalidate_wbi_cache().await;
-                mixin_key = self.get_wbi_keys().await?;
-                continue;
-            }
-            return Ok(raw);
+        let mixin_key = self.get_wbi_keys().await?;
+        let signed = signed_params_with_mixin(&params, &mixin_key);
+        let url = build_url(url, &signed)?;
+        let resp = self
+            .send_retry(
+                url.as_str(),
+                || self.http.post(url.clone()).form(form),
+                false,
+            )
+            .await?;
+        let raw: serde_json::Value = resp.json().await?;
+        if is_wbi_failure(&raw) {
+            // POST is not idempotent, so never resend it (a retry could
+            // duplicate a comment/danmaku/coin). Just drop the stale key so the
+            // next user-triggered call signs with fresh credentials.
+            self.invalidate_wbi_cache().await;
         }
-        unreachable!()
+        Ok(raw)
     }
 
     #[allow(dead_code)] // only used by feature-gated WBI endpoints
@@ -295,16 +405,26 @@ impl BiliClient {
         Ok(serde_json::from_value(raw)?)
     }
 
+    /// WBI-signed POST with the `dm_img_*` fingerprint params appended.
+    #[allow(dead_code)] // only used by feature-gated WBI endpoints
+    pub(crate) async fn wbi_post_dm<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        params: Params,
+        form: &FormData,
+    ) -> Result<BiliResponse<T>, BiliError> {
+        self.wbi_post(url, params.append(device::dm_img_params()), form)
+            .await
+    }
+
     pub async fn get_bytes(&self, url: &str) -> Result<Vec<u8>, BiliError> {
-        let resp = self
-            .send_retry(url, || self.inner.http.get(url), true)
-            .await?;
+        let resp = self.send_retry(url, || self.http.get(url), true).await?;
         Ok(resp.bytes().await?.to_vec())
     }
 
     #[must_use]
     pub fn http(&self) -> &reqwest::Client {
-        &self.inner.http
+        &self.http
     }
 
     /// HTTP client for large file downloads.
@@ -313,7 +433,7 @@ impl BiliClient {
     /// timeout), so slow multi-hundred-MB downloads are not cut off.
     #[must_use]
     pub fn download_http(&self) -> &reqwest::Client {
-        &self.inner.download_http
+        &self.download_http
     }
 
     pub async fn post<T: DeserializeOwned>(
@@ -322,8 +442,49 @@ impl BiliClient {
         form: &FormData,
     ) -> Result<BiliResponse<T>, BiliError> {
         let resp = self
-            .send_retry(url, || self.inner.http.post(url).form(form), false)
+            .send_retry(url, || self.http.post(url).form(form), false)
             .await?;
         Ok(resp.json().await?)
+    }
+
+    /// POST with all parameters in the query string and an empty body.
+    ///
+    /// Used by `GenWebTicket`, which is a POST but only reads query params.
+    #[allow(dead_code)] // only used by the device bootstrap
+    pub(crate) async fn post_query_raw(
+        &self,
+        url: &str,
+        params: Params,
+    ) -> Result<serde_json::Value, BiliError> {
+        let url = build_url(url, &params)?;
+        let resp = self
+            .send_retry(url.as_str(), || self.http.post(url.clone()), false)
+            .await?;
+        Ok(resp.json().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_url_preserves_percent_encoding_for_wbi() {
+        let params = Params::new().push("keyword", "one one four");
+        let url = build_url(
+            "https://api.bilibili.com/x/web-interface/wbi/search/all/v2",
+            &params,
+        )
+        .unwrap();
+        assert_eq!(url.query(), Some("keyword=one%20one%20four"));
+        // `reqwest`'s form encoding would have produced `one+one+four`.
+        assert!(!url.as_str().contains('+'));
+    }
+
+    #[test]
+    fn build_url_appends_to_existing_query() {
+        let params = Params::new().push("a", "1");
+        let url = build_url("https://example.com/x?existing=1", &params).unwrap();
+        assert_eq!(url.query(), Some("existing=1&a=1"));
     }
 }

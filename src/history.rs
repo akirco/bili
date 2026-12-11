@@ -1,4 +1,5 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
 use crate::error::BiliError;
 use crate::video::{VideoDimension, VideoOwner, VideoPage, VideoRights, VideoStat};
 use serde::{Deserialize, Serialize};
@@ -6,27 +7,26 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct HistoryClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl HistoryClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取观看历史记录
+    /// Get watch history
     ///
     /// `GET https://api.bilibili.com/x/web-interface/history/cursor`
     ///
-    /// 该接口使用游标而非页码翻页：把上一次响应的 `data.cursor`
-    /// 中的 `max` / `view_at` / `business` 原样传回来即可获取下一页。
+    /// This endpoint paginates with a cursor rather than a page number: pass the
+    /// `max` / `view_at` / `business` values from the previous response's
+    /// `data.cursor` back unchanged to get the next page.
     ///
-    /// - `max`: 历史记录截止目标 id（默认 0）
-    /// - `view_at`: 历史记录截止时间戳（默认 0，表示当前时间）
-    /// - `business`: 截止目标业务类型（`archive` / `pgc` / `live` / `article` 等）
-    /// - `ps`: 每页项数（默认 20，最大 30）
+    /// - `max`: history cutoff target id (default 0)
+    /// - `view_at`: history cutoff timestamp (default 0, meaning the current time)
+    /// - `business`: cutoff target business type (`archive` / `pgc` / `live` / `article`, etc.)
+    /// - `ps`: items per page (default 20, max 30)
     pub async fn list(
         &self,
         max: Option<i64>,
@@ -52,11 +52,11 @@ impl HistoryClient {
         Ok(resp)
     }
 
-    /// 删除观看历史记录
+    /// Delete a watch history entry
     ///
     /// `POST https://api.bilibili.com/x/web-interface/history/del`
     ///
-    /// - `aid`: 视频 avid
+    /// - `aid`: video avid
     pub async fn delete(&self, aid: i64) -> Result<BiliResponse<serde_json::Value>, BiliError> {
         let csrf = self.client.csrf()?;
 
@@ -75,10 +75,10 @@ impl HistoryClient {
             .await
     }
 
-    /// 清空观看历史记录
+    /// Clear watch history
     ///
     /// `POST https://api.bilibili.com/x/web-interface/history/clear`
-    pub async fn clear(&self) -> Result<BiliResponse<Option<serde_json::Value>>, BiliError> {
+    pub async fn clear(&self) -> Result<BiliResponse<EmptyData>, BiliError> {
         let csrf = self.client.csrf()?;
 
         let form = FormBuilder::new().push("type", "clear").csrf(csrf).build();
@@ -91,7 +91,7 @@ impl HistoryClient {
             .await
     }
 
-    /// 获取稍后再看列表
+    /// Get the watch later list
     ///
     /// `GET https://api.bilibili.com/x/v2/history/toview`
     pub async fn toview_list(&self) -> Result<BiliResponse<ToviewResult>, BiliError> {
@@ -103,12 +103,12 @@ impl HistoryClient {
             .await
     }
 
-    /// 添加视频到稍后再看
+    /// Add a video to watch later
     ///
     /// `POST https://api.bilibili.com/x/v2/history/toview/add`
     ///
-    /// - `aid`: 视频 avid (与 bvid 任选一个)
-    /// - `bvid`: 视频 bvid (与 aid 任选一个)
+    /// - `aid`: video avid (choose one of aid or bvid)
+    /// - `bvid`: video bvid (choose one of aid or bvid)
     pub async fn toview_add(
         &self,
         aid: Option<i64>,
@@ -132,12 +132,12 @@ impl HistoryClient {
             .await
     }
 
-    /// 从稍后再看中删除视频
+    /// Remove a video from watch later
     ///
     /// `POST https://api.bilibili.com/x/v2/history/toview/del`
     ///
-    /// - `aid`: 视频 avid (删除指定记录)
-    /// - `viewed`: 是否删除已观看的 (true=删除所有已观看的)
+    /// - `aid`: video avid (delete the specified entry)
+    /// - `viewed`: whether to delete watched entries (true=delete all watched entries)
     pub async fn toview_del(
         &self,
         aid: Option<i64>,
@@ -161,10 +161,10 @@ impl HistoryClient {
             .await
     }
 
-    /// 清空稍后再看列表
+    /// Clear the watch later list
     ///
     /// `POST https://api.bilibili.com/x/v2/history/toview/clear`
-    pub async fn toview_clear(&self) -> Result<BiliResponse<Option<serde_json::Value>>, BiliError> {
+    pub async fn toview_clear(&self) -> Result<BiliResponse<EmptyData>, BiliError> {
         let csrf = self.client.csrf()?;
 
         let form = FormBuilder::new().csrf(csrf).build();
@@ -189,6 +189,12 @@ fn drop_cursor_item(result: &mut HistoryResult, max: Option<i64>, view_at: Optio
         result.list.remove(0);
     }
 }
+
+/// Empty `data` payload returned by endpoints that only report success.
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct EmptyData {}
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +238,7 @@ mod tests {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HistoryItem {
@@ -244,7 +251,7 @@ pub struct HistoryItem {
     pub videos: i64,
     pub author_name: String,
     pub author_face: String,
-    pub author_mid: i64,
+    pub author_mid: Mid,
     pub view_at: i64,
     pub progress: i64,
     pub badge: String,
@@ -260,6 +267,7 @@ pub struct HistoryItem {
     pub live_status: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HistoryItemHistory {
@@ -273,6 +281,7 @@ pub struct HistoryItemHistory {
     pub dt: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HistoryTab {
@@ -281,6 +290,7 @@ pub struct HistoryTab {
     pub name: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HistoryCursor {
@@ -290,6 +300,7 @@ pub struct HistoryCursor {
     pub ps: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HistoryResult {
@@ -301,6 +312,7 @@ pub struct HistoryResult {
     pub ps: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct ToviewItem {
@@ -329,6 +341,7 @@ pub struct ToviewItem {
     pub bvid: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct ToviewResult {

@@ -158,6 +158,25 @@ impl Params {
             .collect()
     }
 
+    /// Serialize to a URL query string using `encodeURIComponent`-compatible
+    /// percent-encoding (space as `%20`, uppercase hex).
+    ///
+    /// This is the same encoding used by [`crate::wbi`] when computing
+    /// `w_rid`, so the signed params are byte-for-byte identical to what goes
+    /// on the wire.
+    #[must_use]
+    pub fn to_query_string(&self) -> String {
+        self.items
+            .iter()
+            .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// Convert to a map, **dropping insertion order**.
+    ///
+    /// WBI signing depends on parameter order; never use this output to build a
+    /// signed query. Use [`Self::to_query_string`] instead.
     #[must_use]
     pub fn into_hashmap(self) -> HashMap<String, String> {
         self.items.into_iter().collect()
@@ -165,6 +184,12 @@ impl Params {
 
     pub(crate) fn insert(&mut self, key: String, value: String) {
         self.items.push((key, value));
+    }
+
+    /// Append every pair of `other`, preserving order.
+    pub(crate) fn append(mut self, other: Params) -> Self {
+        self.items.extend(other.items);
+        self
     }
 
     pub(crate) fn sort_by_key(&mut self) {
@@ -196,6 +221,41 @@ impl From<Vec<(String, String)>> for Params {
     }
 }
 
+/// `encodeURIComponent`-compatible percent-encoding.
+///
+/// Keeps `A-Z a-z 0-9 - _ . ! ~ * ' ( )` as-is and encodes every other byte as
+/// uppercase `%XX` (in particular space becomes `%20`, never `+`).
+///
+/// WBI signs the values using this encoding, so requests must send the query
+/// string built by [`Params::to_query_string`] rather than letting `reqwest`
+/// re-encode it (which would turn spaces into `+`).
+pub(crate) fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut result = String::with_capacity(s.len());
+    for &byte in s.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => result.push(byte as char),
+            _ => {
+                result.push('%');
+                result.push(HEX[(byte >> 4) as usize] as char);
+                result.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +280,14 @@ mod tests {
         let p = Params::new().push("key", "val");
         let q = p.as_query();
         assert_eq!(q, vec![("key", "val")]);
+    }
+
+    #[test]
+    fn params_to_query_string_uses_percent_encoding() {
+        let p = Params::new()
+            .push("keyword", "one one four")
+            .push("xb", "a&b=c");
+        assert_eq!(p.to_query_string(), "keyword=one%20one%20four&xb=a%26b%3Dc");
     }
 
     #[test]

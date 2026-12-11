@@ -1,29 +1,28 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct SearchClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl SearchClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 综合搜索 (web端, Wbi签名)
+    /// General search (web, Wbi-signed)
     ///
     /// `GET https://api.bilibili.com/x/web-interface/wbi/search/all/v2`
     ///
-    /// 返回和关键字相关的20条信息
+    /// Returns 20 results related to the keyword
     ///
-    /// - `keyword`: 需要搜索的关键词
-    /// - `page`: 页码
-    /// - `page_size`: 每页项数 (默认20)
+    /// - `keyword`: keyword to search for
+    /// - `page`: page number
+    /// - `page_size`: items per page (default 20)
     pub async fn all(
         &self,
         keyword: &str,
@@ -46,24 +45,24 @@ impl SearchClient {
             .await
     }
 
-    /// 分类搜索 (web端, Wbi签名)
+    /// Category search (web, Wbi-signed)
     ///
     /// `GET https://api.bilibili.com/x/web-interface/wbi/search/type`
     ///
-    /// - `keyword`: 需要搜索的关键词
-    /// - `page`: 页码
-    /// - `page_size`: 每页项数 (默认20)
-    /// - `search_type`: 搜索目标类型
-    ///   - video: 视频
-    ///   - `media_bangumi`: 番剧
-    ///   - `media_ft`: 影视
-    ///   - live: 直播间及主播
-    ///   - `live_room`: 直播间
-    ///   - `live_user`: 主播
-    ///   - article: 专栏
-    ///   - topic: 话题
-    ///   - `bili_user`: 用户
-    ///   - photo: 相簿
+    /// - `keyword`: keyword to search for
+    /// - `page`: page number
+    /// - `page_size`: items per page (default 20)
+    /// - `search_type`: target type to search
+    ///   - video: videos
+    ///   - `media_bangumi`: anime
+    ///   - `media_ft`: film and TV
+    ///   - live: live rooms and streamers
+    ///   - `live_room`: live rooms
+    ///   - `live_user`: streamers
+    ///   - article: articles
+    ///   - topic: topics
+    ///   - `bili_user`: users
+    ///   - photo: albums
     pub async fn query(
         &self,
         keyword: &str,
@@ -90,13 +89,13 @@ impl SearchClient {
             .await
     }
 
-    /// 搜索用户
+    /// Search users
     ///
     /// `GET https://api.bilibili.com/x/web-interface/wbi/search/type` (`search_type=bili_user`)
     ///
-    /// - `keyword`: 需要搜索的关键词
-    /// - `page`: 页码
-    /// - `page_size`: 每页项数 (默认20)
+    /// - `keyword`: keyword to search for
+    /// - `page`: page number
+    /// - `page_size`: items per page (default 20)
     pub async fn user(
         &self,
         keyword: &str,
@@ -121,11 +120,11 @@ impl SearchClient {
             .await
     }
 
-    /// 获取热搜列表 (Wbi签名)
+    /// Get the trending search list (Wbi-signed)
     ///
     /// `GET https://api.bilibili.com/x/web-interface/wbi/search/square`
     ///
-    /// - `limit`: 结果限制 (范围 [1, 50])
+    /// - `limit`: result limit (range [1, 50])
     pub async fn hot(&self, limit: i64) -> Result<BiliResponse<SearchSquareResult>, BiliError> {
         let params = Params::new()
             .push_val("limit", limit)
@@ -138,11 +137,12 @@ impl SearchClient {
             .await
     }
 
-    /// 获取热搜列表 (web端)
+    /// Get the trending search list (web)
     ///
     /// `GET https://s.search.bilibili.com/main/hotword`
     ///
-    /// 榜单每隔固定时间统计一次，请求后返回搜索前10的关键词
+    /// The ranking is computed at a fixed interval; the request returns the
+    /// top 10 search keywords.
     pub async fn hot_word(&self) -> Result<BiliResponse<SearchHotWordResult>, BiliError> {
         self.client
             .get("https://s.search.bilibili.com/main/hotword", Params::new())
@@ -150,13 +150,14 @@ impl SearchClient {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchVideo {
     pub r#type: String,
     pub id: i64,
     pub author: String,
-    pub mid: i64,
+    pub mid: Mid,
     pub typeid: String,
     pub typename: String,
     pub arcurl: String,
@@ -182,6 +183,7 @@ pub struct SearchVideo {
     pub rank_score: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchMediaScore {
@@ -189,6 +191,7 @@ pub struct SearchMediaScore {
     pub score: f64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchMediaDisplayInfo {
@@ -202,6 +205,7 @@ pub struct SearchMediaDisplayInfo {
     pub border_color_night: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchMediaBadge {
@@ -215,6 +219,7 @@ pub struct SearchMediaBadge {
     pub bg_style: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchMediaEp {
@@ -228,6 +233,7 @@ pub struct SearchMediaEp {
     pub long_title: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchMedia {
@@ -269,6 +275,7 @@ pub struct SearchMedia {
     pub badges: Vec<SearchMediaBadge>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchLiveRoom {
@@ -294,6 +301,7 @@ pub struct SearchLiveRoom {
     pub attentions: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchLiveUser {
@@ -314,6 +322,7 @@ pub struct SearchLiveUser {
     pub attentions: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchArticle {
@@ -321,7 +330,7 @@ pub struct SearchArticle {
     pub like: i64,
     pub title: String,
     pub rank_offset: i64,
-    pub mid: i64,
+    pub mid: Mid,
     pub image_urls: Vec<String>,
     pub template_id: i64,
     pub category_id: i64,
@@ -335,6 +344,7 @@ pub struct SearchArticle {
     pub category_name: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchTopic {
@@ -347,7 +357,7 @@ pub struct SearchTopic {
     pub rank_offset: i64,
     pub cover: String,
     pub update: i64,
-    pub mid: i64,
+    pub mid: Mid,
     pub click: i64,
     pub tp_type: i64,
     pub keyword: String,
@@ -358,6 +368,7 @@ pub struct SearchTopic {
     pub rank_score: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchUserResVideo {
@@ -367,8 +378,12 @@ pub struct SearchUserResVideo {
     pub pubdate: i64,
     pub arcurl: String,
     pub pic: String,
-    pub play: serde_json::Value,
-    pub dm: serde_json::Value,
+    /// Play count; the API sometimes returns it as a string.
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
+    pub play: i64,
+    /// Danmaku count; the API sometimes returns it as a string.
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
+    pub dm: i64,
     pub coin: i64,
     pub fav: i64,
     pub desc: String,
@@ -377,6 +392,7 @@ pub struct SearchUserResVideo {
     pub is_union_video: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchUserOfficialVerify {
@@ -384,11 +400,12 @@ pub struct SearchUserOfficialVerify {
     pub desc: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchUser {
     pub r#type: String,
-    pub mid: i64,
+    pub mid: Mid,
     pub uname: String,
     pub usign: String,
     pub fans: i64,
@@ -405,6 +422,7 @@ pub struct SearchUser {
     pub hit_columns: Vec<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchPhoto {
@@ -414,7 +432,7 @@ pub struct SearchPhoto {
     pub hit_columns: Vec<String>,
     pub rank_offset: i64,
     pub cover: String,
-    pub mid: i64,
+    pub mid: Mid,
     pub uname: String,
     pub rank_index: i64,
     pub view: i64,
@@ -466,6 +484,7 @@ impl<'de> serde::Deserialize<'de> for SearchResultItem {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchHotWordItem {
@@ -485,6 +504,7 @@ pub struct SearchHotWordItem {
     pub icon: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchHotWordResult {
@@ -495,6 +515,7 @@ pub struct SearchHotWordResult {
     pub list: Vec<SearchHotWordItem>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchSquareTrendingItem {
@@ -505,6 +526,7 @@ pub struct SearchSquareTrendingItem {
     pub goto: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchSquareTrending {
@@ -514,18 +536,20 @@ pub struct SearchSquareTrending {
     pub top_list: Vec<serde_json::Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchSquareResult {
     pub trending: SearchSquareTrending,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchAllResult {
     pub seid: String,
     pub page: i64,
-    /// 接口字段名是小写的 `pagesize`
+    /// The API field name is lowercase `pagesize`
     pub pagesize: i64,
     #[serde(rename = "numResults")]
     pub num_results: i64,
@@ -545,7 +569,8 @@ pub struct SearchAllResult {
     pub result: Vec<SearchResultItem>,
 }
 
-/// 分类搜索 API 响应
+/// Category search API response
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SearchTypeResult {

@@ -1,14 +1,38 @@
-//! Bilibili API client library and CLI.
+//! Bilibili API client library.
 //!
 //! The library is organised by API domain, one module per area
 //! ([`video`], [`user`], [`search`], …), each gated behind a Cargo feature of
 //! the same name so a consumer only compiles what it calls. [`BiliClient`] is
 //! the single entry point: it owns the HTTP client, the cookie jar and the WBI
 //! key cache, and hands out the per-domain clients via `client.video()`,
-//! `client.user()`, and so on.
+//! `client.user()`, and so on. Response models live in the module that owns
+//! them (for example `video::VideoPage`, `subtitle::VideoSubtitle`).
 //!
-//! Response models live in the same module as their client: `video::VideoInfo`
-//! sits next to `video::VideoClient`.
+//! The `bili` command-line tool is an optional binary in this same package,
+//! compiled only with the `cli` feature (`cargo install --path . --features
+//! cli`). Library consumers never pull in `clap` or `qrcode`.
+//!
+//! # TLS backend
+//!
+//! `reqwest` is built with `default-features = false`, so the TLS stack is
+//! chosen here rather than inherited. The default `bili` features enable
+//! `rustls` with the `ring` provider (no `aws-lc-rs`). Consumers who want a
+//! different backend disable default features and re-enable the API domains
+//! they use:
+//!
+//! ```toml
+//! # rustls without a built-in provider; install one (for example `ring`)
+//! # at runtime before building the client.
+//! bili = { version = "0.1", default-features = false, features = ["video", "rustls-no-provider"] }
+//!
+//! # platform TLS (OpenSSL / Secure Transport / SChannel)
+//! bili = { version = "0.1", default-features = false, features = ["video", "native-tls"] }
+//! ```
+//!
+//! Cargo features are additive: if another dependency enables a different
+//! reqwest TLS feature, both backends may be compiled. `bili` itself always
+//! uses the client built by [`BiliClientBuilder`], so the selected backend is
+//! the one reqwest picks for that build.
 //!
 //! The example below only touches the always-available core; the per-domain
 //! clients appear with their feature:
@@ -18,7 +42,8 @@
 //!
 //! # fn main() -> Result<(), BiliError> {
 //! let client = BiliClient::builder().build()?;
-//! // With the `video` feature: `client.video().info(None, Some(bvid)).await?`
+//! // With the `video` feature:
+//! // `client.video().info(VideoRef::Bvid(bvid)).await?`
 //! println!("logged in: {}", client.is_logged_in());
 //! # Ok(())
 //! # }
@@ -26,6 +51,7 @@
 
 pub mod client;
 pub mod cookie;
+mod device;
 pub mod error;
 mod serde_util;
 pub mod wbi;
@@ -57,9 +83,11 @@ pub mod user;
 #[cfg(feature = "video")]
 pub mod video;
 
-pub use client::{BiliClient, BiliClientBuilder, BiliResponse, FormBuilder, FormData, Params};
+pub use client::{BiliClient, BiliClientBuilder, BiliResponse, FormBuilder, FormData, Mid, Params};
 pub use cookie::CookieStore;
 pub use error::BiliError;
+#[cfg(feature = "video")]
+pub use video::VideoRef;
 
 /// Common imports for convenient glob importing.
 ///
@@ -76,7 +104,10 @@ pub use error::BiliError;
 /// (`bili::video::VideoInfo`), which keeps names like `Video` out of the
 /// caller's namespace.
 pub mod prelude {
-    pub use crate::{BiliClient, BiliClientBuilder, BiliError, BiliResponse, CookieStore};
+    pub use crate::{BiliClient, BiliClientBuilder, BiliError, BiliResponse, CookieStore, Mid};
+
+    #[cfg(feature = "video")]
+    pub use crate::video::VideoRef;
 
     #[cfg(feature = "action")]
     pub use crate::action::ActionClient;

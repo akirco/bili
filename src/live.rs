@@ -1,51 +1,76 @@
-//! 直播相关接口：直播间搜索、直播流地址、直播分区数据。
+//! Live-related endpoints: live room search, live stream URLs, and live category
+//! data.
 //!
-//! 只覆盖三块能力，接口都来自 web 端（`live.bilibili.com` / `api.live.bilibili.com`）：
+//! Only three capabilities are covered, all from the web endpoints
+//! (`live.bilibili.com` / `api.live.bilibili.com`):
 //!
-//! - [`LiveClient::search`] — 按关键字搜直播间
-//! - [`LiveClient::media`] — 取某个直播间的播放流（FLV / HLS）
-//! - [`LiveClient::categories`] — 直播分区列表（父分区 + 子分区）
+//! - [`LiveClient::search`] — search live rooms by keyword
+//! - [`LiveClient::media`] — fetch the playback streams (FLV / HLS) for a live room
+//! - [`LiveClient::categories`] — live category list (parent + child categories)
 
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, Params};
+use crate::client::{ApiTransport, BiliResponse, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const LIVE_API: &str = "https://api.live.bilibili.com";
 const LIVE_WEB: &str = "https://live.bilibili.com";
 
+/// `access_id` is a gaia token that is valid for roughly a day.
+const WEBID_TTL: Duration = Duration::from_hours(24);
+
+/// Per-area `w_webid` cache shared by every [`LiveClient`] built from the same
+/// [`BiliClient`], so paging through a category does not re-scrape the page.
+#[derive(Default)]
+pub(crate) struct WebidCache {
+    entries: RwLock<HashMap<(i64, i64), (String, Instant)>>,
+}
+
+impl WebidCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    async fn get(&self, key: (i64, i64)) -> Option<String> {
+        let guard = self.entries.read().await;
+        let (value, expires) = guard.get(&key)?;
+        (Instant::now() < *expires).then(|| value.clone())
+    }
+
+    async fn insert(&self, key: (i64, i64), value: String) {
+        self.entries
+            .write()
+            .await
+            .insert(key, (value, Instant::now() + WEBID_TTL));
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveClient {
-    client: BiliClient,
-    /// 分区 `(parent_area_id, area_id)` → `w_webid`。
-    ///
-    /// `access_id` 是按分区下发的 gaia 令牌（约一天有效），翻页时复用同一份，
-    /// 免得每翻一页都重抓一次分区页 HTML。
-    webid_cache: Arc<RwLock<HashMap<(i64, i64), String>>>,
+    client: Arc<ApiTransport>,
 }
 
 impl LiveClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-            webid_cache: Arc::new(RwLock::new(HashMap::new())),
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 搜索直播间 (Wbi签名)
+    /// Search live rooms (Wbi signed)
     ///
     /// `GET https://api.bilibili.com/x/web-interface/wbi/search/type`
     /// (`search_type=live_room`)
     ///
-    /// 走的是综合搜索的分类接口而不是 `live.bilibili.com` 的 `searchType`：
-    /// 两者的结果字段基本一致，但前者已经是本crate里做过签名的公开入口，
-    /// 且不需要额外的 `qv_id` 之类的反爬参数。
+    /// This uses the general search's category endpoint rather than
+    /// `live.bilibili.com`'s `searchType`: the result fields are basically the same,
+    /// but the former is already a signed public entry point in this crate and does
+    /// not need extra anti-crawl parameters such as `qv_id`.
     ///
-    /// - `keyword`: 需要搜索的关键词
-    /// - `page`: 页码
-    /// - `page_size`: 每页项数 (默认20)
+    /// - `keyword`: keyword to search for
+    /// - `page`: page number
+    /// - `page_size`: items per page (default 20)
     pub async fn search(
         &self,
         keyword: &str,
@@ -71,23 +96,25 @@ impl LiveClient {
             .await
     }
 
-    /// 获取直播间的播放流 (Wbi签名)
+    /// Fetch the playback streams for a live room (Wbi signed)
     ///
     /// `GET https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo`
     ///
-    /// 返回值是一棵「协议 → 格式 → 编码 → 地址」四层嵌套的结构：
+    /// The response is a four-level nested structure of
+    /// "protocol → format → codec → URL":
     ///
-    /// - `protocol_name`：`http_stream`（HTTP-FLV）或 `http_hls`（HLS）
-    /// - `format_name`：`flv` / `ts` / `fmp4`
-    /// - `codec_name`：`avc` / `hevc`
+    /// - `protocol_name`: `http_stream` (HTTP-FLV) or `http_hls` (HLS)
+    /// - `format_name`: `flv` / `ts` / `fmp4`
+    /// - `codec_name`: `avc` / `hevc`
     ///
-    /// 其中 `ts` 和 `fmp4` 都是 HLS 播放列表（`base_url` 返回的是 m3u8），
-    /// 区别只在切片容器；`flv` 才是可直接拉流的 FLV。
+    /// Both `ts` and `fmp4` are HLS playlists (`base_url` returns an m3u8); they
+    /// differ only in the segment container. Only `flv` is a directly playable FLV.
     ///
-    /// 用 [`LivePlayInfo::streams`] 把四层结构拍平成一个列表更方便使用。
+    /// [`LivePlayInfo::streams`] flattens the four-level structure into a single
+    /// list for convenience.
     ///
-    /// - `room_id`: 直播间号（短号 `short_id` 也能用，B站会自行跳转）
-    /// - `qn`: 画质，0 表示由服务端决定；可用画质见 `g_qn_desc`
+    /// - `room_id`: room id (the short id `short_id` also works; Bilibili redirects)
+    /// - `qn`: quality; 0 lets the server decide; see `g_qn_desc` for the options
     pub async fn media(
         &self,
         room_id: i64,
@@ -98,13 +125,14 @@ impl LiveClient {
             // 0=FLV, 1=HLS，两个都要才拿得到完整列表
             .push("protocol", "0,1")
             .push("format", "0,1,2")
-            .push("codec", "0,1")
+            .push("codec", "0,1,2")
             .push_val("qn", qn.unwrap_or(0))
             .push("platform", "web")
             .push_val("ptype", 8)
             .push_val("dolby", 5)
             .push_val("panorama", 1)
-            .push("eotf", "0,1")
+            .push("eotf", "0,1,2")
+            .push("supported_drms", "0,1,2,3")
             .push("qrcode", "true")
             .push_val("req_reason", 0)
             // 直播接口的固定埋点值，缺了会 -352
@@ -117,15 +145,17 @@ impl LiveClient {
             .await
     }
 
-    /// 直播分区列表
+    /// Live category list
     ///
     /// `GET https://api.live.bilibili.com/xlive/web-interface/v1/index/getWebAreaList`
     ///
-    /// `data.data` 是父分区数组，每个父分区带一个 `list` 装子分区。
-    /// 用 [`LiveAreaList::flat`] 可以直接拿到「父分区 + 子分区」拍平后的一层列表。
+    /// `data.data` is an array of parent categories, each with a `list` of child
+    /// categories. [`LiveAreaList::flat`] gives a flat one-level list of
+    /// "parent + child" entries directly.
     ///
-    /// 注意父分区 id 是数字、子分区 id 是字符串（`"86"`），这是接口本身的
-    /// 序列化不一致，所以两级的 `id` 字段类型不同。
+    /// Note that parent category ids are numbers while child category ids are
+    /// strings (`"86"`); this is an inconsistency in the API's own serialization, so
+    /// the `id` fields differ in type between the two levels.
     pub async fn categories(&self) -> Result<BiliResponse<LiveAreaList>, BiliError> {
         let params = Params::new().push_val("source_id", 2);
         self.client
@@ -136,31 +166,34 @@ impl LiveClient {
             .await
     }
 
-    /// 按分区取直播间列表 (Wbi签名)
+    /// Fetch the live room list for a category (Wbi signed)
     ///
     /// `GET https://api.live.bilibili.com/xlive/web-interface/v1/second/getList`
     ///
-    /// 这是「直播分区页」背后的接口，能拿到某个分区**当前正在直播**的房间，
-    /// 按人气排序，一页 40 条。
+    /// This is the endpoint behind the "live category page". It returns the rooms
+    /// **currently live** in a category, sorted by popularity, 40 per page.
     ///
-    /// # 必须传 `w_webid`
+    /// # `w_webid` is required
     ///
-    /// 该接口没有 `w_webid` 会直接返回 `-352`。这个值不是常量，而是从分区页
-    /// HTML（`live.bilibili.com/p/eden/area-tags`）的 `window._render_data_.access_id`
-    /// 里取出来的 gaia 令牌，绑定 buvid 与 UA、有效期约一天。所以本方法会先抓
-    /// 一次分区页拿令牌，再发签名请求；同一 [`LiveClient`] 内按分区缓存，
-    /// 避免翻页时每页都抓一次 HTML。
+    /// Without `w_webid` this endpoint returns `-352` outright. The value is not a
+    /// constant; it is a gaia token taken from `window._render_data_.access_id` in
+    /// the category page HTML (`live.bilibili.com/p/eden/area-tags`), bound to the
+    /// buvid and UA, valid for about a day. So this method first fetches the
+    /// category page once for the token, then sends the signed request; it caches
+    /// per category within the same [`LiveClient`] so paging does not re-scrape the
+    /// HTML on every page.
     ///
-    /// # 匿名可用性
+    /// # Anonymous availability
     ///
-    /// 实测匿名请求也会被拦（`-352`），带登录 Cookie 才能稳定拿到数据。
-    /// 需要先用 [`BiliClient::login`](crate::BiliClient) 或 `--cookies` 登录。
+    /// In practice anonymous requests are blocked too (`-352`); login cookies are
+    /// needed to reliably get data. Log in first with
+    /// [`BiliClient::login`](crate::BiliClient) or `--cookies`.
     ///
-    /// # 参数
+    /// # Parameters
     ///
-    /// - `parent_area_id`: 父分区 id（见 [`LiveAreaParent::id`]）
-    /// - `area_id`: 子分区 id；传 `0` 表示整个父分区
-    /// - `page`: 页码，从 1 开始
+    /// - `parent_area_id`: parent category id (see [`LiveAreaParent::id`])
+    /// - `area_id`: child category id; pass `0` for the whole parent category
+    /// - `page`: page number, starting from 1
     pub async fn areas(
         &self,
         parent_area_id: i64,
@@ -188,13 +221,16 @@ impl LiveClient {
             .await
     }
 
-    /// 取分区页的 `access_id`（即 `second/getList` 的 `w_webid`）。
+    /// Fetch the category page's `access_id` (i.e. the `w_webid` for
+    /// `second/getList`).
     ///
-    /// 抓不到时返回空串，交给接口自己报 `-352`，这样错误信息仍是上游的原文。
+    /// Errors out when it cannot be fetched and leaves the failure to the caller; do
+    /// not write an empty string into the cache, otherwise that category will keep
+    /// returning `-352` from then on with no chance to retry.
     async fn area_webid(&self, parent_area_id: i64, area_id: i64) -> Result<String, BiliError> {
         let key = (parent_area_id, area_id);
-        if let Some(cached) = self.webid_cache.read().await.get(&key) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.client.webid_cache.get(key).await {
+            return Ok(cached);
         }
 
         let params = Params::new()
@@ -204,15 +240,16 @@ impl LiveClient {
             .client
             .get_text(&format!("{LIVE_WEB}/p/eden/area-tags"), params)
             .await?;
-        let webid = extract_access_id(&html).unwrap_or_default();
-        self.webid_cache.write().await.insert(key, webid.clone());
+        let webid = extract_access_id(&html)
+            .ok_or_else(|| BiliError::Parse("live area-tags did not contain access_id".into()))?;
+        self.client.webid_cache.insert(key, webid.clone()).await;
         Ok(webid)
     }
 }
 
-/// 从 `"access_id":"<jwt>"` 里抠出令牌。
+/// Extract the token from `"access_id":"<jwt>"`.
 ///
-/// 不用正则：只需要找一次固定前缀，再读到下一个引号即可。
+/// No regex: just find the fixed prefix once, then read up to the next quote.
 fn extract_access_id(html: &str) -> Option<String> {
     const NEEDLE: &str = "\"access_id\"";
     let start = html.find(NEEDLE)?;
@@ -225,13 +262,14 @@ fn extract_access_id(html: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-/// `second/getList` 的 `data`：某个分区当前正在直播的房间。
+/// The `data` of `second/getList`: the rooms currently live in a category.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveRoomList {
-    /// 该分区当前开播房间总数
+    /// Total number of rooms currently live in this category
     pub count: i64,
-    /// 1 = 还有下一页
+    /// 1 = there is a next page
     pub has_more: i64,
     pub list: Vec<LiveAreaRoom>,
     pub banner: serde_json::Value,
@@ -240,33 +278,34 @@ pub struct LiveRoomList {
 }
 
 impl LiveRoomList {
-    /// 是否还有下一页。
+    /// Whether there is a next page.
     #[must_use]
     pub fn has_next(&self) -> bool {
         self.has_more == 1 && !self.list.is_empty()
     }
 }
 
-/// 分区列表里的直播间。
+/// A live room in a category list.
 ///
-/// 与搜索结果不同，这里**没有** `live_status` 字段——能进这个列表本身就代表
-/// 正在直播。
+/// Unlike search results, there is **no** `live_status` field here: being in this
+/// list already means the room is live.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveAreaRoom {
     pub roomid: i64,
     pub uid: i64,
     pub uname: String,
-    /// 头像
+    /// Avatar
     pub face: String,
     pub title: String,
-    /// 封面
+    /// Cover
     pub cover: String,
     pub system_cover: String,
     pub user_cover: String,
-    /// 当前人气值
+    /// Current popularity
     pub online: i64,
-    /// 子分区 id（数值）
+    /// Child category id (numeric)
     pub area_id: i64,
     pub area_name: String,
     pub area_v2_id: i64,
@@ -274,27 +313,28 @@ pub struct LiveAreaRoom {
     pub area_v2_parent_id: i64,
     pub area_v2_parent_name: String,
     pub parent_id: i64,
-    /// 实测该字段会返回 `null`，而不是缺省或空串
+    /// In practice this field returns `null`, not an absent value or empty string
     #[serde(deserialize_with = "crate::serde_util::null_as_default")]
     pub parent_name: String,
-    /// 开播/关播相关标记，含义由上游定义
+    /// Live/offline related flags; the meaning is defined upstream
     pub flag: i64,
     pub live_key: String,
     pub session_id: String,
     pub is_auto_play: i64,
-    /// 看过的人数（展示用）
+    /// Number of viewers (for display)
     pub watched_show: serde_json::Value,
     pub verify: serde_json::Value,
 }
 
 impl LiveAreaRoom {
-    /// 直播间地址。
+    /// Live room URL.
     #[must_use]
     pub fn url(&self) -> String {
         format!("{LIVE_WEB}/{}", self.roomid)
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveSearchResult {
@@ -313,66 +353,75 @@ pub struct LiveSearchResult {
     #[serde(rename = "egg_hit")]
     pub egg_hit: i64,
     pub pageinfo: serde_json::Value,
-    /// `search_type=live_room` 时这里是直播间数组。
+    /// With `search_type=live_room` this is an array of live rooms.
     ///
-    /// 个别情况下会退化成 `{"live_room": [...]}` 这种对象形式，用
-    /// [`Self::rooms`] 读取可以兼容两种形状。
+    /// Occasionally it degrades to the object form `{"live_room": [...]}`; reading
+    /// it via [`Self::rooms`] handles both shapes.
     pub result: serde_json::Value,
     pub show_column: i64,
 }
 
 impl LiveSearchResult {
-    /// 取出直播间列表，兼容 `result` 为数组或 `{live_room: [...]}` 两种情况。
-    #[must_use]
-    pub fn rooms(&self) -> Vec<LiveRoomBrief> {
+    /// Get the live room list, handling `result` as either an array or
+    /// `{live_room: [...]}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BiliError::Parse`] when `result` is neither an array nor
+    /// `{live_room: [...]}`, or when an item fails to parse, so that "the response
+    /// shape changed" is not disguised as an empty list.
+    pub fn rooms(&self) -> Result<Vec<LiveRoomBrief>, BiliError> {
         let array = if self.result.is_array() {
             self.result.clone()
+        } else if self.result.is_null() {
+            return Ok(Vec::new());
         } else {
-            self.result
-                .get("live_room")
-                .cloned()
-                .unwrap_or(serde_json::Value::Array(Vec::new()))
+            self.result.get("live_room").cloned().ok_or_else(|| {
+                BiliError::Parse("live search result has no live_room array".into())
+            })?
         };
-        serde_json::from_value(array).unwrap_or_default()
+        serde_json::from_value(array).map_err(|e| BiliError::Parse(e.to_string()))
     }
 }
 
-/// 直播间搜索结果项。
+/// A live room search result item.
 ///
-/// 字段来自真实响应；接口偶尔省略部分键，所以整体 `#[serde(default)]`。
+/// The fields come from real responses; the endpoint occasionally omits some keys,
+/// so the whole struct uses `#[serde(default)]`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveRoomBrief {
-    /// 搜索结果类型，固定为 `live_room`
+    /// Result type, always `live_room`
     #[serde(rename = "type")]
     pub kind: String,
-    /// 直播间号，等价于 `roomid`
+    /// Live room id, equivalent to `roomid`
     pub id: i64,
     pub roomid: i64,
     pub short_id: i64,
-    /// 主播 uid
+    /// Streamer uid
     pub uid: i64,
     pub uname: String,
     pub uface: String,
     pub title: String,
-    /// `//i0.hdslb.com/...` 协议相对地址，使用时需补 `https:`
+    /// Protocol-relative URL like `//i0.hdslb.com/...`; prepend `https:` to use it
     pub cover: String,
     pub user_cover: String,
-    /// 子分区 id（对应 [`LiveAreaChild::id`] 的数值形式）
+    /// Child category id (the numeric form of [`LiveAreaChild::id`])
     pub area: i64,
-    /// 子分区名，如「其他单机」。
+    /// Child category name, e.g. "Other Single-player".
     ///
-    /// 命中关键字时 B站会用 `<em class="keyword">…</em>` 包住匹配片段，
-    /// 需要纯文本时用 [`Self::cate_name_text`]。
+    /// When a keyword matches, Bilibili wraps the matched segment in
+    /// `<em class="keyword">…</em>`; use [`Self::cate_name_text`] for plain text.
     pub cate_name: String,
-    /// 1 = 直播中，0 = 未开播，2 = 轮播
+    /// 1 = live, 0 = offline, 2 = looping
     pub live_status: i64,
-    /// 开播时间，形如 `2026-11-17 17:09:21`
+    /// Time the stream started, e.g. `2026-11-17 17:09:21`
     pub live_time: String,
-    /// 当前在线人气值
+    /// Current online popularity
     pub online: i64,
     pub attentions: i64,
-    /// 主播打的标签，逗号分隔
+    /// Tags set by the streamer, comma-separated
     pub tags: String,
     pub is_fold: bool,
     pub is_live_room_inline: i64,
@@ -383,21 +432,21 @@ pub struct LiveRoomBrief {
 }
 
 impl LiveRoomBrief {
-    /// 去掉 `cate_name` 里的 `<em>` 高亮标签。
+    /// Strip the `<em>` highlight tags from `cate_name`.
     #[must_use]
     pub fn cate_name_text(&self) -> String {
         strip_em_tags(&self.cate_name)
     }
 
-    /// 去掉 `title` 里的 `<em>` 高亮标签。
+    /// Strip the `<em>` highlight tags from `title`.
     #[must_use]
     pub fn title_text(&self) -> String {
         strip_em_tags(&self.title)
     }
 }
 
-/// 去掉搜索结果里的 `<em class="keyword">…</em>`，只留文字。
-fn strip_em_tags(input: &str) -> String {
+/// Strip `<em class="keyword">…</em>` from search results, keeping only the text.
+pub(super) fn strip_em_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find('<') {
@@ -414,18 +463,19 @@ fn strip_em_tags(input: &str) -> String {
     out
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayInfo {
     pub room_id: i64,
     pub short_id: i64,
     pub uid: i64,
-    /// 1 = 直播中，0 = 未开播，2 = 轮播
+    /// 1 = live, 0 = offline, 2 = looping
     pub live_status: i64,
     pub live_time: i64,
-    /// 未开播时整个字段为 `null`
+    /// This whole field is `null` when offline
     pub playurl_info: Option<LivePlayUrlInfo>,
-    /// 是否开启「付费直播」
+    /// Whether "paid live" is enabled
     pub is_hidden: bool,
     pub encrypted: bool,
     pub pwd_verified: bool,
@@ -433,9 +483,10 @@ pub struct LivePlayInfo {
 }
 
 impl LivePlayInfo {
-    /// 把「协议 → 格式 → 编码 → 地址」四层结构拍平成一个列表。
+    /// Flatten the four-level "protocol → format → codec → URL" structure into a
+    /// single list.
     ///
-    /// 未开播（`playurl_info` 为 `null`）时返回空列表。
+    /// Returns an empty list when offline (`playurl_info` is `null`).
     #[must_use]
     pub fn streams(&self) -> Vec<LiveStream> {
         let Some(info) = &self.playurl_info else {
@@ -478,13 +529,13 @@ impl LivePlayInfo {
         out
     }
 
-    /// 优先取 HTTP-FLV 地址（[`Self::streams`] 里第一个 `flv`），没有则退化成第一个地址。
+    /// Prefer the HTTP-FLV URL (the first `flv` in [`Self::streams`]), or `None`.
     #[must_use]
     pub fn best_flv(&self) -> Option<LiveStream> {
         self.streams().into_iter().find(|s| s.format == "flv")
     }
 
-    /// 优先取 HLS（m3u8）地址，没有则返回 `None`。
+    /// Prefer the HLS (m3u8) URL, or `None` if unavailable.
     #[must_use]
     pub fn best_hls(&self) -> Option<LiveStream> {
         self.streams()
@@ -493,6 +544,7 @@ impl LivePlayInfo {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayUrlInfo {
@@ -500,22 +552,24 @@ pub struct LivePlayUrlInfo {
     pub playurl: Option<LivePlayUrl>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayUrl {
-    /// 拉流时必须带的 `Referer`
+    /// `Referer` that must be sent when pulling the stream
     pub referer: String,
     pub cid: i64,
-    /// 当前返回的清晰度（数值形式）
+    /// Currently returned quality (numeric form)
     pub qn: i64,
     pub stream: Vec<LivePlayStream>,
-    /// 各清晰度的名称，如 `30000` → `杜比`
+    /// Names of each quality, e.g. `30000` → `Dolby`
     pub g_qn_desc: Vec<LiveQnDesc>,
-    /// 若因未登录/未开播等原因降级播放，这里说明原因
+    /// Explains why playback was downgraded, e.g. not logged in or offline
     pub p2p_data: serde_json::Value,
     pub dolby_qn: serde_json::Value,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveQnDesc {
@@ -525,14 +579,16 @@ pub struct LiveQnDesc {
     pub attr_desc: serde_json::Value,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayStream {
-    /// `http_stream`（FLV）或 `http_hls`（HLS）
+    /// `http_stream` (FLV) or `http_hls` (HLS)
     pub protocol_name: String,
     pub format: Vec<LivePlayFormat>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayFormat {
@@ -541,66 +597,70 @@ pub struct LivePlayFormat {
     pub codec: Vec<LivePlayCodec>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayCodec {
-    /// `avc`（H.264）或 `hevc`（H.265）
+    /// `avc` (H.264) or `hevc` (H.265)
     pub codec_name: String,
-    /// 该编码提供哪些画质
+    /// Which qualities this codec provides
     pub accept_qn: Vec<i64>,
-    /// 当前返回的画质
+    /// Currently returned quality
     pub current_qn: i64,
     pub base_url: String,
     pub url_info: Vec<LivePlayUrlEntry>,
-    /// 相对地址形式（部分场景下 `base_url` 为空）
+    /// Relative URL form (`base_url` is empty in some cases)
     pub url: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LivePlayUrlEntry {
-    /// 形如 `https://cn-xxx.bilivideo.com/`，以 `/` 结尾
+    /// Like `https://cn-xxx.bilivideo.com/`, ending with `/`
     pub host: String,
-    /// CDN 附加参数，形如 `?expires=...&sign=...`
+    /// Extra CDN parameters, like `?expires=...&sign=...`
     pub extra: String,
-    /// 只有 P2P 场景才非空
+    /// Non-empty only in P2P scenarios
     pub stream_ttl: i64,
 }
 
-/// [`LivePlayInfo::streams`] 拍平后的单条流地址。
+/// A single stream URL flattened by [`LivePlayInfo::streams`].
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct LiveStream {
     pub protocol: String,
     pub format: String,
     pub codec: String,
     pub quality: i64,
-    /// 可直接请求的完整地址
+    /// Full URL that can be requested directly
     pub url: String,
     pub host: String,
     pub extra: String,
-    /// 请求 `url` 时需要携带的 `Referer`
+    /// `Referer` to send when requesting `url`
     pub referer: String,
 }
 
 impl LiveStream {
-    /// 是否是 HTTP-FLV 流（可用 ffmpeg 直接录制）。
+    /// Whether this is an HTTP-FLV stream (can be recorded directly with ffmpeg).
     #[must_use]
     pub fn is_flv(&self) -> bool {
         self.format == "flv"
     }
 
-    /// 是否是 HLS 流（地址是 m3u8 播放列表）。
+    /// Whether this is an HLS stream (the URL is an m3u8 playlist).
     ///
-    /// `fmp4` 格式也是 HLS，只是切片容器不同，因此这里按协议名判断而不是格式名。
+    /// The `fmp4` format is also HLS, only with a different segment container, so
+    /// this checks the protocol name rather than the format name.
     #[must_use]
     pub fn is_hls(&self) -> bool {
         self.protocol == "http_hls"
     }
 }
 
-/// `getWebAreaList` 的 `data`。
+/// The `data` of `getWebAreaList`.
 ///
-/// 真正的分区数组在 `data.data` 里（`expid` 是 A/B 实验号）。
+/// The actual category array is in `data.data` (`expid` is the A/B experiment id).
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveAreaList {
@@ -609,9 +669,11 @@ pub struct LiveAreaList {
 }
 
 impl LiveAreaList {
-    /// 拍平成一层：先父分区本身，再紧跟它的所有子分区。
+    /// Flatten into one level: the parent category itself first, then all of its
+    /// child categories.
     ///
-    /// 返回 `(parent, Option<child>)`，`None` 表示这条是父分区自己。
+    /// Returns `(parent, Option<child>)`; `None` means the entry is the parent
+    /// category itself.
     #[must_use]
     pub fn flat(&self) -> Vec<(&LiveAreaParent, Option<&LiveAreaChild>)> {
         let mut out = Vec::new();
@@ -625,21 +687,24 @@ impl LiveAreaList {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveAreaParent {
-    /// 父分区 id，**数字**
+    /// Parent category id, **numeric**
     pub id: i64,
     pub name: String,
     pub list: Vec<LiveAreaChild>,
 }
 
-/// 子分区。
+/// A child category.
 ///
-/// 接口里子分区的 `id` / `parent_id` 都是**字符串**（`"86"` / `"2"`），
-/// 与父分区 id 的数字类型不一致。`pk_status` / `lock_status` / `act_id`
-/// 也是字符串（多数为空串），`area_type` 反而是数字。
-/// 这里保留原始类型，需要数值时用 [`LiveAreaChild::id_num`]。
+/// In the API, a child category's `id` / `parent_id` are both **strings**
+/// (`"86"` / `"2"`), inconsistent with the numeric parent category id.
+/// `pk_status` / `lock_status` / `act_id` are also strings (mostly empty), while
+/// `area_type` is numeric. The original types are kept here; use
+/// [`LiveAreaChild::id_num`] when a numeric value is needed.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct LiveAreaChild {
@@ -648,21 +713,21 @@ pub struct LiveAreaChild {
     pub parent_name: String,
     pub name: String,
     pub pinyin: String,
-    /// 旧版分区 id，部分老接口还在用
+    /// Legacy category id, still used by some old endpoints
     pub old_area_id: String,
-    /// 活动 id，空串表示没有
+    /// Activity id; an empty string means none
     pub act_id: String,
     pub pk_status: String,
     pub hot_status: i64,
     pub lock_status: String,
-    /// 分区图标
+    /// Category icon
     pub pic: String,
-    /// 行业分类 id，如 `2`（网游）/ `1`（娱乐）
+    /// Industry category id, e.g. `2` (games) / `1` (entertainment)
     pub area_type: i64,
 }
 
 impl LiveAreaChild {
-    /// 把字符串 id 解析成数字（`"86"` → `86`），解析失败返回 `None`。
+    /// Parse the string id into a number (`"86"` → `86`); returns `None` on failure.
     #[must_use]
     pub fn id_num(&self) -> Option<i64> {
         self.id.parse().ok()
@@ -671,6 +736,7 @@ impl LiveAreaChild {
 
 #[cfg(test)]
 mod tests {
+    use super::strip_em_tags;
     use super::*;
 
     #[test]
@@ -682,17 +748,23 @@ mod tests {
             ]),
             ..Default::default()
         };
-        assert_eq!(array.rooms().len(), 2);
-        assert_eq!(array.rooms()[0].roomid, 1);
+        assert_eq!(array.rooms().unwrap().len(), 2);
+        assert_eq!(array.rooms().unwrap()[0].roomid, 1);
 
         let object = LiveSearchResult {
             result: serde_json::json!({"live_room": [{"roomid": 3}]}),
             ..Default::default()
         };
-        assert_eq!(object.rooms()[0].roomid, 3);
+        assert_eq!(object.rooms().unwrap()[0].roomid, 3);
 
         let empty = LiveSearchResult::default();
-        assert!(empty.rooms().is_empty());
+        assert!(empty.rooms().unwrap().is_empty());
+
+        let unexpected = LiveSearchResult {
+            result: serde_json::json!({"rooms": []}),
+            ..Default::default()
+        };
+        assert!(unexpected.rooms().is_err());
     }
 
     #[test]

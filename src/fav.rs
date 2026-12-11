@@ -1,25 +1,24 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct FavClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl FavClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取收藏夹详细信息
+    /// Get favorite folder details
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/folder/info`
     ///
-    /// - `media_id`: 收藏夹 id
+    /// - `media_id`: favorite folder id
     pub async fn folder_info(
         &self,
         media_id: i64,
@@ -30,13 +29,13 @@ impl FavClient {
             .await
     }
 
-    /// 获取用户创建的收藏夹列表
+    /// Get the list of favorite folders created by a user
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/folder/created/list-all`
     ///
-    /// - `up_mid`: 目标用户 mid
-    /// - `r#type`: 资源类型 (默认2=视频)
-    /// - `rid`: 资源avid (可选)
+    /// - `up_mid`: target user mid
+    /// - `r#type`: resource type (default 2 = video)
+    /// - `rid`: resource avid (optional)
     pub async fn folder_list_all(
         &self,
         up_mid: i64,
@@ -45,7 +44,8 @@ impl FavClient {
     ) -> Result<BiliResponse<FavFolderListResult>, BiliError> {
         let mut params = Params::new()
             .push_val("up_mid", up_mid)
-            .push_val("type", r#type.unwrap_or(2));
+            .push_val("type", r#type.unwrap_or(2))
+            .push("web_location", "333.999");
         if let Some(r) = rid {
             params = params.push_val("rid", r);
         }
@@ -57,13 +57,13 @@ impl FavClient {
             .await
     }
 
-    /// 获取用户收藏的收藏夹列表
+    /// Get the list of favorite folders collected by a user
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/folder/collected/list`
     ///
-    /// - `up_mid`: 目标用户 mid
-    /// - `ps`: 每页项数
-    /// - `pn`: 页码
+    /// - `up_mid`: target user mid
+    /// - `ps`: number of items per page
+    /// - `pn`: page number
     pub async fn collected_list(
         &self,
         up_mid: i64,
@@ -85,12 +85,12 @@ impl FavClient {
             .await
     }
 
-    /// 批量获取收藏资源信息
+    /// Batch get favorite resource info
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/resource/infos`
     ///
-    /// - `resources`: 资源列表 (格式: "avid:type,avid:type,...")
-    /// - `platform`: 平台
+    /// - `resources`: resource list (format: "avid:type,avid:type,...")
+    /// - `platform`: platform
     pub async fn resource_infos(
         &self,
         resources: &str,
@@ -100,24 +100,23 @@ impl FavClient {
         if let Some(p) = platform {
             params = params.push("platform", p);
         }
-        let resp: serde_json::Value = self
-            .client
-            .get_raw("https://api.bilibili.com/x/v3/fav/resource/infos", params)
-            .await?;
-        Ok(serde_json::from_value(resp["data"].clone())?)
+        self.client
+            .get::<Vec<FavResource>>("https://api.bilibili.com/x/v3/fav/resource/infos", params)
+            .await?
+            .into_data("fav.resource_infos")
     }
 
-    /// 获取收藏夹内容列表
+    /// Get the content list of a favorite folder
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/resource/list`
     ///
-    /// - `media_id`: 收藏夹 id
-    /// - `tid`: 分区 tid
-    /// - `keyword`: 关键词
-    /// - `r#type`: 资源类型
-    /// - `ps`: 每页项数 (默认20)
-    /// - `pn`: 页码
-    /// - `platform`: 平台
+    /// - `media_id`: favorite folder id
+    /// - `tid`: category tid
+    /// - `keyword`: keyword
+    /// - `r#type`: resource type
+    /// - `pn`: page number
+    /// - `ps`: number of items per page (default 20)
+    /// - `platform`: platform
     #[allow(clippy::too_many_arguments)]
     pub async fn resource_list(
         &self,
@@ -125,8 +124,8 @@ impl FavClient {
         tid: Option<i64>,
         keyword: Option<&str>,
         r#type: Option<i64>,
-        ps: Option<i64>,
         pn: Option<i64>,
+        ps: Option<i64>,
         platform: Option<&str>,
     ) -> Result<BiliResponse<FavResourceListResult>, BiliError> {
         let mut params = Params::new().push_val("media_id", media_id);
@@ -139,10 +138,10 @@ impl FavClient {
         if let Some(t) = r#type {
             params = params.push_val("type", t);
         }
-        params = params.push_val("ps", ps.unwrap_or(20));
         if let Some(p) = pn {
             params = params.push_val("pn", p);
         }
+        params = params.push_val("ps", ps.unwrap_or(20));
         if let Some(p) = platform {
             params = params.push("platform", p);
         }
@@ -151,12 +150,12 @@ impl FavClient {
             .await
     }
 
-    /// 获取收藏资源 id 列表
+    /// Get the list of favorite resource ids
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/resource/ids`
     ///
-    /// - `media_id`: 收藏夹 id
-    /// - `platform`: 平台
+    /// - `media_id`: favorite folder id
+    /// - `platform`: platform
     pub async fn resource_ids(
         &self,
         media_id: i64,
@@ -166,21 +165,20 @@ impl FavClient {
         if let Some(p) = platform {
             params = params.push("platform", p);
         }
-        let resp: serde_json::Value = self
-            .client
-            .get_raw("https://api.bilibili.com/x/v3/fav/resource/ids", params)
-            .await?;
-        Ok(serde_json::from_value(resp["data"].clone())?)
+        self.client
+            .get::<Vec<FavResourceId>>("https://api.bilibili.com/x/v3/fav/resource/ids", params)
+            .await?
+            .into_data("fav.resource_ids")
     }
 
-    /// 创建收藏夹
+    /// Create a favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/folder/add`
     ///
-    /// - `title`: 收藏夹标题
-    /// - `intro`: 收藏夹简介
-    /// - `privacy`: 是否私密 (0=公开, 1=私密)
-    /// - `cover`: 收藏夹封面 url
+    /// - `title`: favorite folder title
+    /// - `intro`: favorite folder description
+    /// - `privacy`: whether private (0 = public, 1 = private)
+    /// - `cover`: favorite folder cover url
     pub async fn folder_add(
         &self,
         title: &str,
@@ -203,15 +201,15 @@ impl FavClient {
             .await
     }
 
-    /// 编辑收藏夹
+    /// Edit a favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/folder/edit`
     ///
-    /// - `media_id`: 收藏夹 id
-    /// - `title`: 收藏夹标题
-    /// - `intro`: 收藏夹简介
-    /// - `privacy`: 是否私密 (0=公开, 1=私密)
-    /// - `cover`: 收藏夹封面 url
+    /// - `media_id`: favorite folder id
+    /// - `title`: favorite folder title
+    /// - `intro`: favorite folder description
+    /// - `privacy`: whether private (0 = public, 1 = private)
+    /// - `cover`: favorite folder cover url
     pub async fn folder_edit(
         &self,
         media_id: i64,
@@ -236,11 +234,11 @@ impl FavClient {
             .await
     }
 
-    /// 删除收藏夹
+    /// Delete a favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/folder/del`
     ///
-    /// - `media_ids`: 收藏夹 id 列表 (逗号分隔)
+    /// - `media_ids`: list of favorite folder ids (comma-separated)
     pub async fn folder_del(
         &self,
         media_ids: &str,
@@ -257,15 +255,15 @@ impl FavClient {
             .await
     }
 
-    /// 复制收藏资源到另一个收藏夹
+    /// Copy favorite resources to another favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/copy`
     ///
-    /// - `src_media_id`: 源收藏夹 id
-    /// - `tar_media_id`: 目标收藏夹 id
-    /// - `mid`: 用户 mid
-    /// - `resources`: 资源列表 (格式: "avid:type,avid:type,...")
-    /// - `platform`: 平台
+    /// - `src_media_id`: source favorite folder id
+    /// - `tar_media_id`: target favorite folder id
+    /// - `mid`: user mid
+    /// - `resources`: resource list (format: "avid:type,avid:type,...")
+    /// - `platform`: platform
     pub async fn resource_copy(
         &self,
         src_media_id: i64,
@@ -290,15 +288,15 @@ impl FavClient {
             .await
     }
 
-    /// 移动收藏资源到另一个收藏夹
+    /// Move favorite resources to another favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/move`
     ///
-    /// - `src_media_id`: 源收藏夹 id
-    /// - `tar_media_id`: 目标收藏夹 id
-    /// - `mid`: 用户 mid
-    /// - `resources`: 资源列表 (格式: "avid:type,avid:type,...")
-    /// - `platform`: 平台
+    /// - `src_media_id`: source favorite folder id
+    /// - `tar_media_id`: target favorite folder id
+    /// - `mid`: user mid
+    /// - `resources`: resource list (format: "avid:type,avid:type,...")
+    /// - `platform`: platform
     pub async fn resource_move(
         &self,
         src_media_id: i64,
@@ -323,13 +321,13 @@ impl FavClient {
             .await
     }
 
-    /// 批量删除收藏资源
+    /// Batch delete favorite resources
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/batch-del`
     ///
-    /// - `media_id`: 收藏夹 id
-    /// - `resources`: 资源列表 (格式: "avid:type,avid:type,...")
-    /// - `platform`: 平台
+    /// - `media_id`: favorite folder id
+    /// - `resources`: resource list (format: "avid:type,avid:type,...")
+    /// - `platform`: platform
     pub async fn resource_batch_del(
         &self,
         media_id: i64,
@@ -353,11 +351,11 @@ impl FavClient {
             .await
     }
 
-    /// 清空收藏夹内容
+    /// Clear the content of a favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/clean`
     ///
-    /// - `media_id`: 收藏夹 id
+    /// - `media_id`: favorite folder id
     pub async fn resource_clean(
         &self,
         media_id: i64,
@@ -374,12 +372,12 @@ impl FavClient {
             .await
     }
 
-    /// 添加视频到收藏夹
+    /// Add a video to a favorite folder
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/deal`
     ///
-    /// - `rid`: 视频 avid
-    /// - `add_media_ids`: 目标收藏夹 id 列表 (逗号分隔)
+    /// - `rid`: video avid
+    /// - `add_media_ids`: target favorite folder id list (comma-separated)
     pub async fn add(
         &self,
         rid: i64,
@@ -391,6 +389,7 @@ impl FavClient {
             .push_val("rid", rid)
             .push("type", "2")
             .push_val("add_media_ids", add_media_ids)
+            .push("platform", "web")
             .csrf(csrf)
             .build();
 
@@ -399,14 +398,14 @@ impl FavClient {
             .await
     }
 
-    /// 收藏资源操作 (添加/移除)
+    /// Favorite resource operation (add/remove)
     ///
     /// `POST https://api.bilibili.com/x/v3/fav/resource/deal`
     ///
-    /// - `rid`: 资源 id (视频 avid)
-    /// - `r#type`: 资源类型 (2=视频)
-    /// - `add_media_ids`: 添加到的收藏夹 id 列表 (逗号分隔)
-    /// - `del_media_ids`: 移除的收藏夹 id 列表 (逗号分隔)
+    /// - `rid`: resource id (video avid)
+    /// - `r#type`: resource type (2 = video)
+    /// - `add_media_ids`: list of favorite folder ids to add to (comma-separated)
+    /// - `del_media_ids`: list of favorite folder ids to remove from (comma-separated)
     pub async fn resource_deal(
         &self,
         rid: i64,
@@ -421,6 +420,7 @@ impl FavClient {
             .push_val("type", r#type)
             .push_opt("add_media_ids", add_media_ids)
             .push_opt("del_media_ids", del_media_ids)
+            .push("platform", "web")
             .csrf(csrf)
             .build();
 
@@ -429,11 +429,11 @@ impl FavClient {
             .await
     }
 
-    /// 检查视频是否已收藏
+    /// Check whether a video is favorited
     ///
     /// `GET https://api.bilibili.com/x/v2/fav/video/favoured`
     ///
-    /// - `aid`: 视频 avid
+    /// - `aid`: video avid
     pub async fn has_favorite(
         &self,
         aid: i64,
@@ -444,11 +444,11 @@ impl FavClient {
             .await
     }
 
-    /// 获取用户创建的收藏夹列表 (简化版)
+    /// Get the list of favorite folders created by a user (simplified)
     ///
     /// `GET https://api.bilibili.com/x/v3/fav/folder/created/list-all`
     ///
-    /// - `up_mid`: 目标用户 mid
+    /// - `up_mid`: target user mid
     pub async fn folder_list(
         &self,
         up_mid: i64,
@@ -463,10 +463,11 @@ impl FavClient {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavFolderUpper {
-    pub mid: i64,
+    pub mid: Mid,
     pub name: String,
     pub face: String,
     pub followed: Option<bool>,
@@ -474,6 +475,7 @@ pub struct FavFolderUpper {
     pub vip_statue: Option<i64>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavFolderCntInfo {
@@ -483,14 +485,15 @@ pub struct FavFolderCntInfo {
     pub share: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavFolderInfo {
-    /// 收藏夹 `media_id`（`fav-items --media-id` 使用此字段）
+    /// Favorite folder `media_id` (`fav-items --media-id` uses this field)
     pub id: i64,
-    /// 收藏夹短 id（旧版标识，不用于 `media_id` 参数）
+    /// Favorite folder short id (legacy identifier, not used for the `media_id` parameter)
     pub fid: i64,
-    pub mid: i64,
+    pub mid: Mid,
     pub attr: i64,
     pub title: String,
     pub cover: Option<String>,
@@ -507,6 +510,7 @@ pub struct FavFolderInfo {
     pub media_count: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavFolderListResult {
@@ -514,14 +518,16 @@ pub struct FavFolderListResult {
     pub list: Vec<FavFolderInfo>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavResourceUpper {
-    pub mid: i64,
+    pub mid: Mid,
     pub name: String,
     pub face: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavResourceCntInfo {
@@ -532,6 +538,7 @@ pub struct FavResourceCntInfo {
     pub share: Option<i64>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavResource {
@@ -554,17 +561,19 @@ pub struct FavResource {
     pub season: Option<serde_json::Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavResourceListResult {
     pub info: FavFolderInfo,
-    /// 空收藏夹或参数错误时接口可能返回 `null`
+    /// The endpoint may return `null` when the folder is empty or the arguments are invalid
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub medias: Vec<FavResource>,
     pub has_more: bool,
     pub ttl: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavResourceId {
@@ -574,12 +583,14 @@ pub struct FavResourceId {
     pub bvid: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavDealResult {
     pub prompt: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct FavHasFavoriteResult {
@@ -587,6 +598,7 @@ pub struct FavHasFavoriteResult {
     pub favoured: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct EmptyDataResult {

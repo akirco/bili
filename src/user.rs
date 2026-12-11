@@ -1,33 +1,36 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct UserClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl UserClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取用户空间详细信息 (Wbi签名)
+    /// Get detailed user space info (Wbi signed)
     ///
     /// `GET https://api.bilibili.com/x/space/wbi/acc/info`
     ///
-    /// - `mid`: 目标用户 mid
+    /// - `mid`: target user mid
     pub async fn info(&self, mid: i64) -> Result<BiliResponse<UserInfo>, BiliError> {
-        let params = Params::new().push_val("mid", mid);
+        let params = Params::new()
+            .push_val("mid", mid)
+            .push("token", "")
+            .push("platform", "web")
+            .push("web_location", "1550101");
         self.client
-            .wbi_get("https://api.bilibili.com/x/space/wbi/acc/info", params)
+            .wbi_get_dm("https://api.bilibili.com/x/space/wbi/acc/info", params)
             .await
     }
 
-    /// 获取当前登录用户自己的信息
+    /// Get the current logged-in user's own info
     ///
     /// `GET https://api.bilibili.com/x/web-interface/nav`
     pub async fn mine(&self) -> Result<serde_json::Value, BiliError> {
@@ -39,13 +42,13 @@ impl UserClient {
             .await
     }
 
-    /// 获取用户投稿视频列表 (Wbi签名)
+    /// Get the user's submitted video list (Wbi signed)
     ///
     /// `GET https://api.bilibili.com/x/space/wbi/arc/search`
     ///
-    /// - `mid`: 目标用户 mid
-    /// - `pn`: 页码 (默认1)
-    /// - `ps`: 每页项数 (默认30)
+    /// - `mid`: target user mid
+    /// - `pn`: page number (default 1)
+    /// - `ps`: number of items per page (default 30)
     pub async fn videos(
         &self,
         mid: i64,
@@ -53,19 +56,27 @@ impl UserClient {
         ps: Option<i64>,
     ) -> Result<BiliResponse<UserVideoListResult>, BiliError> {
         let params = Params::new()
-            .push_val("mid", mid)
             .push_val("pn", pn.unwrap_or(1))
-            .push_val("ps", ps.unwrap_or(30));
+            .push_val("ps", ps.unwrap_or(30))
+            .push("tid", "0")
+            .push("special_type", "")
+            .push("order", "pubdate")
+            .push_val("mid", mid)
+            .push("index", "0")
+            .push("keyword", "")
+            .push("order_avoided", "true")
+            .push("platform", "web")
+            .push("web_location", "333.1387");
         self.client
-            .wbi_get("https://api.bilibili.com/x/space/wbi/arc/search", params)
+            .wbi_get_dm("https://api.bilibili.com/x/space/wbi/arc/search", params)
             .await
     }
 
-    /// 获取用户空间统计信息
+    /// Get user space statistics
     ///
     /// `GET https://api.bilibili.com/x/space/upstat`
     ///
-    /// - `mid`: 目标用户 mid
+    /// - `mid`: target user mid
     pub async fn stat(&self, mid: i64) -> Result<BiliResponse<UserStat>, BiliError> {
         let params = Params::new().push_val("mid", mid);
         self.client
@@ -73,30 +84,24 @@ impl UserClient {
             .await
     }
 
-    /// 获取当前登录用户的 UID
+    /// Get the UID of the current logged-in user
+    ///
+    /// Moved to [`BiliClient::current_uid`](crate::BiliClient::current_uid):
+    /// it only reads a cookie and is not part of the user API.
     ///
     /// # Errors
     ///
-    /// Returns [`BiliError::CookieBuild`] if the store lock is poisoned, or
-    /// [`BiliError::Parse`] if `DedeUserID` is missing or not an integer.
+    /// Same as [`BiliClient::current_uid`](crate::BiliClient::current_uid).
+    #[deprecated(note = "use BiliClient::current_uid()")]
     pub fn get_current_uid(&self) -> Result<i64, BiliError> {
-        let uid = self
-            .client
-            .inner
-            .cookie_store
-            .lock()
-            .map_err(|_| BiliError::CookieBuild("cookie store lock poisoned".into()))?
-            .get("DedeUserID")
-            .map(String::from);
-        uid.and_then(|s| s.parse().ok())
-            .ok_or(BiliError::Parse("Cannot get current user UID".into()))
+        self.client.current_uid()
     }
 
-    /// 关注用户
+    /// Follow a user
     ///
     /// `POST https://api.bilibili.com/x/relation/modify`
     ///
-    /// - `fid`: 目标用户 mid
+    /// - `fid`: target user mid
     pub async fn follow(&self, fid: i64) -> Result<BiliResponse<serde_json::Value>, BiliError> {
         let csrf = self.client.csrf()?;
         let form = FormBuilder::new()
@@ -109,11 +114,11 @@ impl UserClient {
             .await
     }
 
-    /// 取消关注用户
+    /// Unfollow a user
     ///
     /// `POST https://api.bilibili.com/x/relation/modify`
     ///
-    /// - `fid`: 目标用户 mid
+    /// - `fid`: target user mid
     pub async fn unfollow(&self, fid: i64) -> Result<BiliResponse<serde_json::Value>, BiliError> {
         let csrf = self.client.csrf()?;
         let form = FormBuilder::new()
@@ -126,11 +131,11 @@ impl UserClient {
             .await
     }
 
-    /// 移除粉丝
+    /// Remove a follower
     ///
     /// `POST https://api.bilibili.com/x/relation/modify`
     ///
-    /// - `fid`: 目标用户 mid
+    /// - `fid`: target user mid
     pub async fn remove_follower(
         &self,
         fid: i64,
@@ -146,13 +151,13 @@ impl UserClient {
             .await
     }
 
-    /// 批量关注用户
+    /// Batch follow users
     ///
     /// `POST https://api.bilibili.com/x/relation/batch/modify`
     ///
-    /// - `fids`: 目标用户 mid 列表
+    /// - `fids`: list of target user mids
     ///
-    /// 返回失败的 fid 列表
+    /// Returns the list of failed fids
     pub async fn batch_follow(
         &self,
         fids: &[i64],
@@ -173,13 +178,13 @@ impl UserClient {
             .await
     }
 
-    /// 批量拉黑用户
+    /// Batch block users
     ///
     /// `POST https://api.bilibili.com/x/relation/batch/modify`
     ///
-    /// - `fids`: 目标用户 mid 列表
+    /// - `fids`: list of target user mids
     ///
-    /// 返回失败的 fid 列表
+    /// Returns the list of failed fids
     pub async fn batch_block(
         &self,
         fids: &[i64],
@@ -200,27 +205,28 @@ impl UserClient {
             .await
     }
 
-    /// 查询用户关注明细
+    /// Query a user's following details
     ///
     /// `GET https://api.bilibili.com/x/relation/followings`
     ///
-    /// 登录可看当前用户全部，其他用户仅可查看前 100 个
+    /// When logged in you can see all of the current user's followings; for other users
+    /// only the first 100 are visible
     ///
-    /// - `vmid`: 目标用户 mid
-    /// - `ps`: 每页项数 (默认50)
-    /// - `pn`: 页码 (默认1)
+    /// - `vmid`: target user mid
+    /// - `pn`: page number (default 1)
+    /// - `ps`: number of items per page (default 50)
     pub async fn followings(
         &self,
         vmid: i64,
-        ps: Option<i64>,
         pn: Option<i64>,
+        ps: Option<i64>,
     ) -> Result<BiliResponse<RelationFollowingResult>, BiliError> {
         let mut params = Params::new().push_val("vmid", vmid);
-        if let Some(p) = ps {
-            params = params.push_val("ps", p);
-        }
         if let Some(p) = pn {
             params = params.push_val("pn", p);
+        }
+        if let Some(p) = ps {
+            params = params.push_val("ps", p);
         }
         self.client
             .get("https://api.bilibili.com/x/relation/followings", params)
@@ -228,6 +234,7 @@ impl UserClient {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserOfficial {
@@ -237,6 +244,7 @@ pub struct UserOfficial {
     pub r#type: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVipLabel {
@@ -254,6 +262,7 @@ pub struct UserVipLabel {
     pub img_label_uri_hant_static: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserAvatarIcon {
@@ -261,6 +270,7 @@ pub struct UserAvatarIcon {
     pub icon_resource: serde_json::Value,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVip {
@@ -282,6 +292,7 @@ pub struct UserVip {
     pub avatar_icon: UserAvatarIcon,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserPendant {
@@ -294,6 +305,7 @@ pub struct UserPendant {
     pub n_pid: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserNameplate {
@@ -305,6 +317,7 @@ pub struct UserNameplate {
     pub condition: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserFansMedalMedal {
@@ -312,7 +325,7 @@ pub struct UserFansMedalMedal {
     pub target_id: i64,
     pub medal_id: i64,
     pub level: i64,
-    /// 粉丝勋章等级（部分响应中缺失）
+    /// Fan medal level (missing in some responses)
     pub guard_level: Option<i64>,
     pub medal_name: String,
     pub medal_color: i64,
@@ -329,6 +342,7 @@ pub struct UserFansMedalMedal {
     pub score: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserFansMedal {
@@ -338,6 +352,7 @@ pub struct UserFansMedal {
     pub medal: UserFansMedalMedal,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserWatchedShow {
@@ -350,6 +365,7 @@ pub struct UserWatchedShow {
     pub icon_web: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserLiveRoom {
@@ -368,6 +384,7 @@ pub struct UserLiveRoom {
     pub broadcast_type: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserElecShowInfo {
@@ -378,12 +395,14 @@ pub struct UserElecShowInfo {
     pub jump_url: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserElec {
     pub show_info: Option<UserElecShowInfo>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserContract {
@@ -391,12 +410,14 @@ pub struct UserContract {
     pub is_follow_display: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserSchool {
     pub name: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserProfession {
@@ -406,16 +427,18 @@ pub struct UserProfession {
     pub is_show: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserHonourInfo {
-    pub mid: i64,
+    pub mid: Mid,
     pub colour: Option<String>,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub tags: Vec<serde_json::Value>,
     pub is_latest_100honour: Option<i64>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserSeries {
@@ -423,6 +446,7 @@ pub struct UserSeries {
     pub show_upgrade_window: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserSysNotice {
@@ -439,7 +463,7 @@ pub struct UserSysNotice {
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)] // mirrors the upstream API shape
 pub struct UserInfo {
-    pub mid: i64,
+    pub mid: Mid,
     pub name: String,
     pub sex: String,
     pub face: String,
@@ -481,12 +505,14 @@ pub struct UserInfo {
     pub name_render: Option<serde_json::Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserStatItem {
     pub view: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserStat {
@@ -497,7 +523,8 @@ pub struct UserStat {
     pub likes: i64,
 }
 
-/// `x/space/wbi/arc/search` 返回的投稿视频条目。
+/// Submission video entry returned by `x/space/wbi/arc/search`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVideoItem {
@@ -507,15 +534,17 @@ pub struct UserVideoItem {
     pub pic: String,
     pub subtitle: String,
     pub description: String,
-    /// 接口在部分响应中返回字符串 `"1"`，部分返回数字，故保留为原始 JSON。
-    pub copyright: serde_json::Value,
+    /// The endpoint returns the string `"1"` in some responses and a number in others;
+    /// both are parsed as an integer.
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
+    pub copyright: i64,
     pub title: String,
     pub review: i64,
     pub author: String,
-    pub mid: i64,
-    /// 投稿时间（接口字段名是 `created`，不是 `pubdate`）。
+    pub mid: Mid,
+    /// Submission time (the API field name is `created`, not `pubdate`).
     pub created: i64,
-    /// 时长字符串（接口字段名是 `length`，如 `"22:11"`）。
+    /// Duration string (the API field name is `length`, e.g. `"22:11"`).
     pub length: String,
     pub video_review: i64,
     pub aid: i64,
@@ -525,6 +554,7 @@ pub struct UserVideoItem {
     pub is_union_video: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVideoTlistItem {
@@ -533,20 +563,22 @@ pub struct UserVideoTlistItem {
     pub name: String,
 }
 
-/// `data.list`：接口返回三组数据而不是单个数组。
+/// `data.list`: the endpoint returns three groups of data rather than a single array.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVideoList {
-    /// 按分区 tid 分组的信息
+    /// Info grouped by category tid
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub tlist: std::collections::BTreeMap<String, UserVideoTlistItem>,
-    /// 视频列表
+    /// Video list
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub vlist: Vec<UserVideoItem>,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub slist: Vec<serde_json::Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVideoPage {
@@ -555,6 +587,7 @@ pub struct UserVideoPage {
     pub count: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct UserVideoListResult {
@@ -564,16 +597,18 @@ pub struct UserVideoListResult {
     pub page: UserVideoPage,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct BatchModifyResult {
     pub failed_fids: Vec<i64>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct RelationFollowingItem {
-    pub mid: i64,
+    pub mid: Mid,
     pub attribute: i64,
     pub mtime: i64,
     pub tag: Option<Vec<i64>>,
@@ -590,6 +625,7 @@ pub struct RelationFollowingItem {
     pub track_id: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct RelationFollowingResult {

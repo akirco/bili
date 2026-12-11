@@ -253,6 +253,13 @@ async fn set_cookie_updates_cookie_store() {
     drop(client);
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cookie_path).unwrap()).unwrap();
-    assert_eq!(saved["cookies"]["SESSDATA"]["value"], "test-token");
+    let cookies = saved["cookies"]
+        .as_array()
+        .expect("new cookie jar format stores a list");
+    let sessdata = cookies
+        .iter()
+        .find(|cookie| cookie["name"] == "SESSDATA")
+        .expect("SESSDATA must be persisted");
+    assert_eq!(sessdata["value"], "test-token");
     let _ = std::fs::remove_file(cookie_path);
 }

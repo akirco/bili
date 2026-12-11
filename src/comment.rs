@@ -1,32 +1,31 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct CommentClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl CommentClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取评论列表（旧接口，已废弃）
+    /// Get the comment list (legacy endpoint, deprecated)
     ///
     /// `GET https://api.bilibili.com/x/v2/reply/main`
     ///
-    /// B 站已改用 [`Self::list_wbi`]；该旧接口目前可能返回空数据或 412，
-    /// 保留仅为兼容旧调用方。
+    /// Bilibili has moved to [`Self::list_wbi`]; this legacy endpoint may now
+    /// return empty data or 412 and is kept only for backwards compatibility.
     ///
-    /// - `comment_type`: 评论区类型 (1=视频, 11=图文, 17=动态)
-    /// - `oid`: 目标对象 id (视频为 avid)
-    /// - `sort`: 排序方式 (0=按时间, 2=按点赞数, 3=按回复数, 默认0)
-    /// - `pn`: 页码 (默认1)
-    /// - `ps`: 每页项数 (默认20)
+    /// - `comment_type`: comment area type (1=video, 11=image/text, 17=dynamic)
+    /// - `oid`: target object id (avid for videos)
+    /// - `sort`: sort order (0=by time, 2=by likes, 3=by replies, default 0)
+    /// - `pn`: page number (default 1)
+    /// - `ps`: items per page (default 20)
     pub async fn list(
         &self,
         comment_type: i64,
@@ -46,14 +45,14 @@ impl CommentClient {
             .await
     }
 
-    /// 获取评论列表 (Wbi签名)
+    /// Get the comment list (Wbi-signed)
     ///
     /// `GET https://api.bilibili.com/x/v2/reply/wbi/main`
     ///
-    /// - `comment_type`: 评论区类型 (1=视频, 11=图文, 17=动态)
-    /// - `oid`: 目标对象 id (视频为 avid)
-    /// - `mode`: 排序方式 (2=按点赞数, 3=按回复数)
-    /// - `pagination_str`: 翻页参数, 从上次响应中获取
+    /// - `comment_type`: comment area type (1=video, 11=image/text, 17=dynamic)
+    /// - `oid`: target object id (avid for videos)
+    /// - `mode`: sort order (2=by likes, 3=by replies)
+    /// - `pagination_str`: pagination parameter, obtained from the previous response
     pub async fn list_wbi(
         &self,
         comment_type: i64,
@@ -61,30 +60,32 @@ impl CommentClient {
         mode: Option<i64>,
         pagination_str: Option<&str>,
     ) -> Result<BiliResponse<CommentListWbi>, BiliError> {
-        let mut params = Params::new()
+        let params = Params::new()
             .push_val("type", comment_type)
-            .push_val("oid", oid);
-        if let Some(m) = mode {
-            params = params.push_val("mode", m);
-        }
-        if let Some(p) = pagination_str {
-            params = params.push("pagination_str", p);
-        }
+            .push_val("oid", oid)
+            .push_val("mode", mode.unwrap_or(3))
+            .push(
+                "pagination_str",
+                pagination_str.unwrap_or(r#"{"offset":""}"#),
+            )
+            .push("plat", "1")
+            .push("seek_rpid", "")
+            .push("web_location", "1315875");
         self.client
             .wbi_get("https://api.bilibili.com/x/v2/reply/wbi/main", params)
             .await
     }
 
-    /// 发表评论
+    /// Post a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/add`
     ///
-    /// - `comment_type`: 评论区类型 (1=视频, 11=图文, 17=动态)
-    /// - `oid`: 目标对象 id (视频为 avid)
-    /// - `message`: 评论内容
-    /// - `root`: 根评论 rpid (回复某评论时填写, 二级回复用)
-    /// - `parent`: 父评论 rpid (回复某评论时填写, 一级回复用)
-    /// - `plat`: 平台 (1=web)
+    /// - `comment_type`: comment area type (1=video, 11=image/text, 17=dynamic)
+    /// - `oid`: target object id (avid for videos)
+    /// - `message`: comment content
+    /// - `root`: root comment rpid (set when replying; used for second-level replies)
+    /// - `parent`: parent comment rpid (set when replying; used for first-level replies)
+    /// - `plat`: platform (1=web)
     pub async fn add(
         &self,
         comment_type: i64,
@@ -97,28 +98,34 @@ impl CommentClient {
         let csrf = self.client.csrf()?;
 
         let form = FormBuilder::new()
+            .push_val("plat", plat.unwrap_or(1))
             .push_val("type", comment_type)
             .push_val("oid", oid)
             .push("message", message)
             .push_opt_val("root", root)
             .push_opt_val("parent", parent)
-            .push_opt_val("plat", plat)
+            .push("at_name_to_mid", "{}")
+            .push("gaia_source", "main_web")
             .csrf(csrf)
             .build();
 
         self.client
-            .post("https://api.bilibili.com/x/v2/reply/add", &form)
+            .wbi_post_dm(
+                "https://api.bilibili.com/x/v2/reply/add",
+                Params::new(),
+                &form,
+            )
             .await
     }
 
-    /// 点赞评论
+    /// Like a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/action`
     ///
-    /// - `comment_type`: 评论区类型
-    /// - `oid`: 目标对象 id
-    /// - `rpid`: 评论 rpid
-    /// - `action`: 1=点赞, 0=取消点赞
+    /// - `comment_type`: comment area type
+    /// - `oid`: target object id
+    /// - `rpid`: comment rpid
+    /// - `action`: 1=like, 0=unlike
     pub async fn like(
         &self,
         comment_type: i64,
@@ -141,14 +148,14 @@ impl CommentClient {
             .await
     }
 
-    /// 踩评论
+    /// Dislike a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/hate`
     ///
-    /// - `comment_type`: 评论区类型
-    /// - `oid`: 目标对象 id
-    /// - `rpid`: 评论 rpid
-    /// - `action`: 1=踩, 0=取消踩
+    /// - `comment_type`: comment area type
+    /// - `oid`: target object id
+    /// - `rpid`: comment rpid
+    /// - `action`: 1=dislike, 0=undo dislike
     pub async fn hate(
         &self,
         comment_type: i64,
@@ -171,13 +178,13 @@ impl CommentClient {
             .await
     }
 
-    /// 删除评论
+    /// Delete a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/del`
     ///
-    /// - `comment_type`: 评论区类型
-    /// - `oid`: 目标对象 id
-    /// - `rpid`: 评论 rpid
+    /// - `comment_type`: comment area type
+    /// - `oid`: target object id
+    /// - `rpid`: comment rpid
     pub async fn delete(
         &self,
         comment_type: i64,
@@ -198,14 +205,14 @@ impl CommentClient {
             .await
     }
 
-    /// 置顶评论
+    /// Pin a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/top`
     ///
-    /// - `comment_type`: 评论区类型
-    /// - `oid`: 目标对象 id
-    /// - `rpid`: 评论 rpid
-    /// - `action`: 1=置顶, 0=取消置顶
+    /// - `comment_type`: comment area type
+    /// - `oid`: target object id
+    /// - `rpid`: comment rpid
+    /// - `action`: 1=pin, 0=unpin
     pub async fn top(
         &self,
         comment_type: i64,
@@ -228,15 +235,15 @@ impl CommentClient {
             .await
     }
 
-    /// 举报评论
+    /// Report a comment
     ///
     /// `POST https://api.bilibili.com/x/v2/reply/report`
     ///
-    /// - `comment_type`: 评论区类型
-    /// - `oid`: 目标对象 id
-    /// - `rpid`: 评论 rpid
-    /// - `reason`: 举报原因 (1=违法违禁, 2=色情低俗, 3=赌博诈骗, 4=人身攻击, 5=侵犯隐私, 6=垃圾广告, 7=引战, 8=剧透, 9=恶意刷屏, 10=视频无关, 11=其他)
-    /// - `content`: 举报备注 (reason=11时有效)
+    /// - `comment_type`: comment area type
+    /// - `oid`: target object id
+    /// - `rpid`: comment rpid
+    /// - `reason`: report reason (1=illegal, 2=pornographic/vulgar, 3=gambling/fraud, 4=personal attack, 5=privacy violation, 6=spam, 7=trolling, 8=spoilers, 9=malicious flooding, 10=unrelated to video, 11=other)
+    /// - `content`: report note (only effective when reason=11)
     pub async fn report(
         &self,
         comment_type: i64,
@@ -262,6 +269,7 @@ impl CommentClient {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentPage {
@@ -271,6 +279,7 @@ pub struct CommentPage {
     pub acount: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentConfig {
@@ -283,6 +292,7 @@ pub struct CommentConfig {
     pub show_del_log: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentLevelInfo {
@@ -292,6 +302,7 @@ pub struct CommentLevelInfo {
     pub next_exp: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMemberPendant {
@@ -304,6 +315,7 @@ pub struct CommentMemberPendant {
     pub n_pid: Option<i64>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMemberNameplate {
@@ -315,6 +327,7 @@ pub struct CommentMemberNameplate {
     pub condition: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMemberOfficialVerify {
@@ -322,6 +335,7 @@ pub struct CommentMemberOfficialVerify {
     pub desc: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMemberVipLabel {
@@ -339,6 +353,7 @@ pub struct CommentMemberVipLabel {
     pub img_label_uri_hant_static: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMemberVip {
@@ -362,16 +377,18 @@ pub struct CommentMemberVip {
     pub nickname_color: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentMember {
-    pub mid: String,
+    /// uid returned as a string by the API; `Mid`'s `Deserialize` accepts both forms.
+    pub mid: Mid,
     pub uname: String,
     pub sex: String,
     pub sign: String,
     pub avatar: String,
     pub rank: String,
-    /// 接口字段名是 `DisplayRank`（大写 D）。
+    /// The API field name is `DisplayRank` (capital D).
     #[serde(rename = "DisplayRank", alias = "display_rank")]
     pub display_rank: String,
     pub face_nft_new: i64,
@@ -395,7 +412,8 @@ pub struct CommentMember {
     pub contract_desc: String,
 }
 
-/// 评论者装扮信息
+/// Commenter decoration info
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUserSailing {
@@ -404,6 +422,7 @@ pub struct CommentUserSailing {
     pub cardbg_with_focus: Option<CommentUserSailingCard>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUserSailingItem {
@@ -416,6 +435,7 @@ pub struct CommentUserSailingItem {
     pub image_enhance_frame: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUserSailingCard {
@@ -427,6 +447,7 @@ pub struct CommentUserSailingCard {
     pub r#type: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUserSailingFan {
@@ -437,12 +458,14 @@ pub struct CommentUserSailingFan {
     pub num_desc: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentContentEmoteMeta {
     pub size: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentContentEmote {
@@ -458,6 +481,7 @@ pub struct CommentContentEmote {
     pub jump_title: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentContent {
@@ -471,7 +495,8 @@ pub struct CommentContent {
     pub max_line: i64,
 }
 
-/// @某人的信息
+/// Information about an @-mentioned user
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentContentMember {
@@ -480,6 +505,7 @@ pub struct CommentContentMember {
     pub avatar: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentReplyFolder {
@@ -488,6 +514,7 @@ pub struct CommentReplyFolder {
     pub rule: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUpAction {
@@ -495,19 +522,21 @@ pub struct CommentUpAction {
     pub reply: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentReplyControl {
     pub time_desc: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentReply {
     pub rpid: i64,
     pub oid: i64,
     pub r#type: i64,
-    pub mid: i64,
+    pub mid: Mid,
     pub root: i64,
     pub parent: i64,
     pub dialog: i64,
@@ -541,15 +570,17 @@ pub struct CommentReply {
     pub dialog_str: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentUpper {
-    pub mid: i64,
+    pub mid: Mid,
     pub top: Option<CommentReply>,
     #[serde(default)]
     pub vote: Option<serde_json::Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentNotice {
@@ -559,6 +590,7 @@ pub struct CommentNotice {
     pub title: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentFolder {
@@ -567,6 +599,7 @@ pub struct CommentFolder {
     pub rule: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentControl {
@@ -589,6 +622,7 @@ pub struct CommentControl {
     pub disable_jump_emote: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentCursorPagination {
@@ -596,6 +630,7 @@ pub struct CommentCursorPagination {
     pub prev_offset: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentCursor {
@@ -613,6 +648,7 @@ pub struct CommentCursor {
     pub session_id: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentList {
@@ -636,6 +672,7 @@ pub struct CommentList {
     pub control: CommentControl,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentListWbi {
@@ -675,6 +712,7 @@ pub struct CommentListWbi {
     pub context_feature: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CommentAddResult {

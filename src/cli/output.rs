@@ -5,6 +5,7 @@
 //! present them.
 
 use serde_json::Value;
+use std::io::Write;
 
 /// How much of the JSON result to show.
 #[derive(Debug, Clone, Copy)]
@@ -18,7 +19,12 @@ pub enum OutputMode {
 }
 
 /// Print `value` to stdout according to `mode`.
-pub fn print_value(value: &Value, mode: OutputMode) {
+///
+/// # Errors
+///
+/// Returns the underlying I/O error, which lets the caller treat `BrokenPipe`
+/// (for example `bili ... | head`) as a clean exit instead of panicking.
+pub fn print_value(value: &Value, mode: OutputMode) -> std::io::Result<()> {
     let rendered = match mode {
         OutputMode::Raw => serde_json::to_string(value),
         OutputMode::Compact => {
@@ -28,7 +34,8 @@ pub fn print_value(value: &Value, mode: OutputMode) {
         OutputMode::Pretty => serde_json::to_string_pretty(value),
     };
     // Serialising a `Value` cannot fail.
-    println!("{}", rendered.expect("serialising a Value cannot fail"));
+    let rendered = rendered.expect("serialising a Value cannot fail");
+    writeln!(std::io::stdout().lock(), "{rendered}")
 }
 
 /// An API-level failure: the HTTP call succeeded but `code != 0`.

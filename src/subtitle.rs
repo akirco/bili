@@ -1,12 +1,12 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, Params};
+use crate::client::Mid;
+use crate::client::{ApiTransport, BiliResponse, Params};
 use crate::error::BiliError;
-use crate::video::VideoSubtitle;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct SubtitleClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 /// `data` of the player endpoint only carries `subtitle` among the fields we need.
@@ -17,31 +17,32 @@ struct PlayerSubtitleData {
 }
 
 impl SubtitleClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取视频字幕列表
+    /// Get the video subtitle list
     ///
-    /// `GET https://api.bilibili.com/x/player/wbi/v2` (Wbi签名)
+    /// `GET https://api.bilibili.com/x/player/wbi/v2` (Wbi-signed)
     ///
-    /// 返回 `data.subtitle`；未登录或无字幕时字幕列表为空。
+    /// Returns `data.subtitle`; the subtitle list is empty when not logged in
+    /// or when there are no subtitles.
     ///
-    /// - `aid`: 稿件 avid（与 bvid 任选一个）
-    /// - `bvid`: 稿件 bvid（与 aid 任选一个）
-    /// - `cid`: 视频 cid
+    /// - `aid`: submission avid (either aid or bvid)
+    /// - `bvid`: submission bvid (either aid or bvid)
+    /// - `cid`: video cid
     pub async fn list(
         &self,
         aid: Option<i64>,
         bvid: Option<&str>,
         cid: i64,
     ) -> Result<BiliResponse<VideoSubtitle>, BiliError> {
-        let params = video_params(aid, bvid, cid);
+        let params = video_params(aid, bvid, cid)
+            .push("isGaiaAvoided", "false")
+            .push("web_location", "1315873");
         let resp = self
             .client
-            .wbi_get::<PlayerSubtitleData>("https://api.bilibili.com/x/player/wbi/v2", params)
+            .wbi_get_dm::<PlayerSubtitleData>("https://api.bilibili.com/x/player/wbi/v2", params)
             .await?;
         Ok(BiliResponse {
             code: resp.code,
@@ -51,14 +52,14 @@ impl SubtitleClient {
         })
     }
 
-    /// 获取视频 AI 总结（摘要 + 提纲 + AI 字幕）
+    /// Get the video AI summary (abstract + outline + AI subtitles)
     ///
-    /// `GET https://api.bilibili.com/x/web-interface/view/conclusion/get` (Wbi签名)
+    /// `GET https://api.bilibili.com/x/web-interface/view/conclusion/get` (Wbi-signed)
     ///
-    /// - `aid`: 稿件 avid（与 bvid 任选一个）
-    /// - `bvid`: 稿件 bvid（与 aid 任选一个）
-    /// - `cid`: 视频 cid
-    /// - `up_mid`: UP主 mid（可选）
+    /// - `aid`: submission avid (either aid or bvid)
+    /// - `bvid`: submission bvid (either aid or bvid)
+    /// - `cid`: video cid
+    /// - `up_mid`: uploader mid (optional)
     pub async fn summary(
         &self,
         aid: Option<i64>,
@@ -83,59 +84,65 @@ fn video_params(aid: Option<i64>, bvid: Option<&str>, cid: i64) -> Params {
         .push_val("cid", cid)
 }
 
-/// 视频 AI 总结结果（`view/conclusion/get` 的 `data`）。
+/// Video AI summary result (the `data` of `view/conclusion/get`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitleConclusionResult {
-    /// 总结状态：-1 不支持 / 0 有摘要 / 1 无摘要
+    /// Summary status: -1 unsupported / 0 has abstract / 1 no abstract
     pub code: i64,
     pub model_result: SubtitleModelResult,
-    /// 摘要 id
+    /// Summary id
     pub stid: String,
     pub status: i64,
     pub like_num: i64,
     pub dislike_num: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitleModelResult {
-    /// 0 没有摘要 / 1 仅总结 / 2 总结与提纲
+    /// 0 no abstract / 1 summary only / 2 summary and outline
     pub result_type: i64,
-    /// 视频摘要
+    /// Video abstract
     pub summary: String,
-    /// 分段提纲
+    /// Sectioned outline
     pub outline: Vec<SubtitleOutline>,
-    /// AI 字幕（有结果时长度通常为 1）
+    /// AI subtitles (usually length 1 when there is a result)
     pub subtitle: Vec<SubtitleSection>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitleOutline {
     pub title: String,
     pub part_outline: Vec<SubtitlePartOutline>,
-    /// 分段起始时间（秒）
+    /// Section start time (seconds)
     pub timestamp: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitlePartOutline {
-    /// 要点起始时间（秒）
+    /// Point start time (seconds)
     pub timestamp: i64,
     pub content: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitleSection {
     pub part_subtitle: Vec<SubtitlePartSubtitle>,
-    /// 字幕识别起始时间（秒）
+    /// Subtitle recognition start time (seconds)
     pub timestamp: i64,
     pub title: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SubtitlePartSubtitle {
@@ -143,3 +150,52 @@ pub struct SubtitlePartSubtitle {
     pub start_timestamp: i64,
     pub end_timestamp: i64,
 }
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoSubtitleAuthor {
+    pub mid: Mid,
+    pub name: String,
+    pub sex: String,
+    pub face: String,
+    pub sign: String,
+    pub rank: i64,
+    pub birthday: i64,
+    pub is_fake_account: i64,
+    pub is_deleted: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoSubtitleItem {
+    pub id: i64,
+    pub lan: String,
+    pub lan_doc: String,
+    pub is_lock: bool,
+    #[serde(default)]
+    pub author_mid: Option<Mid>,
+    pub subtitle_url: String,
+    pub author: VideoSubtitleAuthor,
+    pub r#type: Option<i64>,
+    pub id_str: Option<String>,
+    pub ai_type: Option<i64>,
+    pub ai_status: Option<i64>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoSubtitle {
+    pub allow_submit: bool,
+    /// Default language info
+    pub lan: String,
+    pub lan_doc: String,
+    /// Subtitle list (the endpoint field name is `subtitles`)
+    #[serde(rename = "subtitles")]
+    pub list: Vec<VideoSubtitleItem>,
+}
+
+/// Old name for [`VideoSubtitleItem`]; kept so existing callers keep compiling.
+pub type VideoSubtitleList = VideoSubtitleItem;

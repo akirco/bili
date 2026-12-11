@@ -1,18 +1,60 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
+use crate::device;
 use crate::error::BiliError;
+use crate::video::VideoRef;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// The web player's video spmid, sent with danmaku writes.
+const VIDEO_SPMID: &str = "333.788.0.0";
+const STATISTICS_DM: &str = r#"{"appId":100,"platform":5,"abtest":"","version":""}"#;
+
+/// Everything `DanmakuClient::send` needs.
+///
+/// ```
+/// use bili::danmaku::DanmakuSendRequest;
+/// use bili::video::VideoRef;
+///
+/// let request = DanmakuSendRequest::new(VideoRef::Aid(170_001), 12345, "hello");
+/// assert_eq!(request.mode, 1);
+/// assert_eq!(request.progress, 0);
+/// ```
+#[derive(Clone, Debug)]
+pub struct DanmakuSendRequest<'a> {
+    /// Video the danmaku belongs to (`aid` or `bvid`).
+    pub video: VideoRef<'a>,
+    /// Part cid (sent as `oid`).
+    pub cid: i64,
+    /// Danmaku text.
+    pub message: &'a str,
+    /// `1` = normal, `4` = bottom, `5` = top.
+    pub mode: i32,
+    /// Position in the video, in milliseconds.
+    pub progress: i64,
+}
+
+impl<'a> DanmakuSendRequest<'a> {
+    /// Start with a normal (scrolling), time-zero danmaku.
+    #[must_use]
+    pub fn new(video: VideoRef<'a>, cid: i64, message: &'a str) -> Self {
+        Self {
+            video,
+            cid,
+            message,
+            mode: 1,
+            progress: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DanmakuClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl DanmakuClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
     /// Fetch danmaku for a video using the protobuf `seg.so` API.
@@ -20,10 +62,16 @@ impl DanmakuClient {
     /// `cid` is the content/part ID. `segment_index` starts at 1 (each segment covers ~6 minutes).
     /// Returns parsed `DanmakuElem` entries.
     pub async fn seg(&self, cid: i64, segment_index: i64) -> Result<Vec<DanmakuElem>, BiliError> {
-        let url = format!(
-            "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index={segment_index}"
-        );
-        let bytes = self.client.get_bytes(&url).await?;
+        let params = Params::new()
+            .push("type", "1")
+            .push_val("oid", cid)
+            .push_val("segment_index", segment_index)
+            .push("pull_mode", "1")
+            .push("web_location", "1315873");
+        let bytes = self
+            .client
+            .wbi_get_bytes("https://api.bilibili.com/x/v2/dm/wbi/web/seg.so", params)
+            .await?;
         Ok(parse_seg_so(&bytes))
     }
 
@@ -124,41 +172,49 @@ impl DanmakuClient {
 
     /// Send a video danmaku.
     ///
-    /// Requires login (SESSDATA + CSRF). `oid` is the video cid.
+    /// Requires login (SESSDATA + CSRF). `request.cid` is the video cid.
     /// `mode`: 1=normal, 4=bottom, 5=top.
-    /// Provide either `aid` or `bvid`.
     pub async fn send(
         &self,
-        oid: i64,
-        msg: &str,
-        mode: i32,
-        progress: i64,
-        aid: Option<i64>,
-        bvid: Option<&str>,
+        request: DanmakuSendRequest<'_>,
     ) -> Result<BiliResponse<DanmakuSendResult>, BiliError> {
         let csrf = self.client.csrf()?;
 
         let mut form = FormBuilder::new()
+            .push("color", "16777215")
+            .push("fontsize", "25")
+            .push("pool", "0")
+            .push_val("mode", request.mode)
             .push("type", "1")
-            .push_val("oid", oid)
-            .push("msg", msg)
-            .push_val("mode", mode)
-            .push_val("progress", progress)
-            .csrf(csrf.clone());
+            .push_val("oid", request.cid)
+            .push("msg", request.message);
 
-        if let Some(aid) = aid {
-            form = form.push_val("aid", aid);
+        match request.video {
+            VideoRef::Aid(aid) => form = form.push_val("aid", aid),
+            VideoRef::Bvid(bvid) => form = form.push("bvid", bvid),
         }
-        if let Some(bvid) = bvid {
-            form = form.push("bvid", bvid);
-        }
+
+        form = form
+            .push_val("progress", request.progress)
+            // Presence of `rnd` lifts the 90s send cooldown to 5s.
+            .push_val("rnd", device::now_millis().saturating_mul(1000))
+            .push("plat", "1")
+            .push("checkbox_type", "0")
+            .push("colorful", "")
+            .push("gaiasource", "main_web")
+            .push("polaris_app_id", "100")
+            .push("polaris_platform", "5")
+            .push("spmid", VIDEO_SPMID)
+            .push("from_spmid", VIDEO_SPMID)
+            .push("statistics", STATISTICS_DM)
+            .csrf(csrf.clone());
 
         let wbi_params = Params::new()
             .push("csrf", csrf)
             .push("web_location", "1315873");
 
         self.client
-            .wbi_post::<DanmakuSendResult>(
+            .wbi_post_dm::<DanmakuSendResult>(
                 "https://api.bilibili.com/x/v2/dm/post",
                 wbi_params,
                 &form.build(),
@@ -543,6 +599,7 @@ mod tests {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuSendResult {
@@ -553,7 +610,8 @@ pub struct DanmakuSendResult {
     pub visible: bool,
 }
 
-/// 弹幕快照 API 返回的弹幕条目
+/// A danmaku entry returned by the danmaku snapshot API
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuSnapshotItem {
@@ -570,20 +628,23 @@ pub struct DanmakuSnapshotItem {
     pub time: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuSnapshotSender {
     pub mid: String,
 }
 
-/// 弹幕快照 API 响应
+/// Danmaku snapshot API response
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuSnapshotResult {
     pub danmaku: Vec<DanmakuSnapshotItem>,
 }
 
-/// 弹幕历史日期 API 响应
+/// Danmaku history dates API response
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuHistoryResult {
@@ -591,6 +652,7 @@ pub struct DanmakuHistoryResult {
 }
 
 /// A single danmaku element parsed from protobuf `seg.so`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DanmakuElem {

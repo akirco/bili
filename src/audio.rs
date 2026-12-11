@@ -1,28 +1,27 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, Params};
+use crate::client::{ApiTransport, BiliResponse, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AudioClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl AudioClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取音频播放地址（历史接口）
+    /// Get the audio playback URL (legacy endpoint)
     ///
     /// `GET https://www.bilibili.com/audio/music-service-c/web/url`
     ///
-    /// B 站音频区已停止投稿，但历史音频仍可通过该接口获取；付费音频只返回
-    /// 试听片段。接口目前仍可用，因此未标记为 deprecated。
+    /// The Bilibili audio area no longer accepts submissions, but legacy audio can
+    /// still be fetched through this endpoint; paid audio only returns a preview
+    /// clip. The endpoint still works, so it is not marked as deprecated.
     ///
-    /// - `sid`: 音频 sid
+    /// - `sid`: audio sid
     pub async fn stream_url(&self, sid: i64) -> Result<BiliResponse<AudioStreamUrl>, BiliError> {
         let params = Params::new()
             .push_val("sid", sid)
@@ -37,19 +36,21 @@ impl AudioClient {
     }
 }
 
-/// 音频流地址（`audio/music-service-c/web/url` 的 `data`）。
+/// Audio stream URL (`data` of `audio/music-service-c/web/url`).
 ///
-/// 接口返回的音质字段名是 `type`，有效期是 `timeout`（秒），
-/// 音频地址在 `cdns` 数组里（第一个通常为主地址，其余为备用）。
+/// The endpoint returns the quality field as `type`, the validity period as
+/// `timeout` (seconds), and the audio URLs in the `cdns` array (the first is
+/// usually the primary address, the rest are backups).
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct AudioStreamUrl {
     pub sid: i64,
-    /// 音质标识：-1 试听 / 1 192K / 2 320K / 3 FLAC
+    /// Quality ID: -1 preview / 1 192K / 2 320K / 3 FLAC
     #[serde(rename = "type")]
     pub quality: i64,
     pub info: String,
-    /// URL 有效时长，单位为秒（一般为 3 小时）
+    /// How long the URL is valid, in seconds (usually 3 hours)
     pub timeout: i64,
     pub size: i64,
     pub cdns: Vec<String>,
@@ -58,7 +59,8 @@ pub struct AudioStreamUrl {
     pub cover: String,
 }
 
-/// `AudioStreamUrl::qualities` 中的音质条目。
+/// A quality entry in `AudioStreamUrl::qualities`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct AudioQuality {
@@ -68,7 +70,7 @@ pub struct AudioQuality {
     pub size: i64,
     pub bps: String,
     pub tag: String,
-    /// 0：不需要会员 / 1：需要会员
+    /// 0: no membership required / 1: membership required
     pub require: i64,
     pub requiredesc: String,
 }

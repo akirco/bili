@@ -24,7 +24,7 @@ use bili::audio::AudioStreamUrl;
 use bili::comment::CommentListWbi;
 use bili::fav::{FavFolderInfo, FavResourceListResult};
 use bili::history::HistoryResult;
-use bili::search::{SearchResultItem, SearchTypeResult, SearchVideo};
+use bili::search::{SearchResultItem, SearchTypeResult, SearchUserResVideo, SearchVideo};
 use bili::user::{UserInfo, UserStat, UserVideoListResult};
 use bili::video::VideoRecommendItem;
 
@@ -518,6 +518,7 @@ fn user_videos_list_is_nested_vlist() {
     assert_eq!(video.length, "22:11");
     assert_eq!(video.video_review, 2365);
     assert_eq!(video.is_union_video, 1);
+    assert_eq!(video.copyright, 1, "string-encoded numbers are normalized");
 }
 
 #[test]
@@ -618,4 +619,47 @@ fn related_items_use_live_response_shape() {
     assert_eq!(items[0].duration, 213);
     assert_eq!(items[0].owner.as_ref().unwrap().name, "UP");
     assert_eq!(items[0].stat.as_ref().unwrap().view, 100);
+}
+
+#[test]
+fn search_user_videos_normalize_string_counts() {
+    let video: SearchUserResVideo = serde_json::from_str(
+        r##"{
+            "aid": 1,
+            "bvid": "BV1",
+            "title": "t",
+            "pubdate": 0,
+            "arcurl": "u",
+            "pic": "p",
+            "play": "2915520",
+            "dm": 14572,
+            "coin": 0,
+            "fav": 0,
+            "desc": "",
+            "duration": "4:2",
+            "is_pay": 0,
+            "is_union_video": 0
+        }"##,
+    )
+    .expect("string numbers are accepted");
+    assert_eq!(video.play, 2_915_520);
+    assert_eq!(video.dm, 14_572);
+}
+
+#[test]
+fn comment_member_mid_accepts_string_or_number() {
+    let member: bili::comment::CommentMember =
+        serde_json::from_str(r##"{"mid": "12345", "uname": "UP"}"##).expect("string mid");
+    assert_eq!(member.mid, 12_345);
+}
+
+#[test]
+fn mid_accepts_number_and_numeric_string() {
+    let number: bili::Mid = serde_json::from_str("12345").expect("number mid");
+    let text: bili::Mid = serde_json::from_str(r#""12345""#).expect("string mid");
+    assert_eq!(number, text);
+    assert_eq!(number, bili::Mid(12_345));
+    assert_eq!(*number, 12_345);
+    assert_eq!(number.to_string(), "12345");
+    assert_eq!(i64::from(number), 12_345);
 }

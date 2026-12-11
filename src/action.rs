@@ -1,27 +1,36 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, FormBuilder, Params};
+use crate::client::{ApiTransport, BiliResponse, FormBuilder, Params};
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Tracking fields the web player submits with like/coin/triple.
+const VIDEO_SPMID: &str = "333.788.0.0";
+const STATISTICS: &str = r#"{"appId":100,"platform":5}"#;
+
+fn player_fields(form: FormBuilder) -> FormBuilder {
+    form.push("eab_x", "1")
+        .push("ramval", "0")
+        .push("source", "web_normal")
+        .push("ga", "1")
+}
+
 #[derive(Clone)]
 pub struct ActionClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl ActionClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 给视频投币
+    /// Give coins to a video
     ///
     /// `POST https://api.bilibili.com/x/web-interface/coin/add`
     ///
-    /// - `aid`: 稿件 avid
-    /// - `multiply`: 投币数量 (1 或 2, 默认1)
-    /// - `select_like`: 投币时是否同时点赞 (默认不点赞)
+    /// - `aid`: submission avid
+    /// - `multiply`: number of coins (1 or 2, default 1)
+    /// - `select_like`: whether to also like while giving coins (defaults to no like)
     pub async fn coin_video(
         &self,
         aid: i64,
@@ -33,23 +42,30 @@ impl ActionClient {
         let form = FormBuilder::new()
             .push_val("aid", aid)
             .push_val("multiply", multiply.unwrap_or(1))
-            .push_opt(
+            .push(
                 "select_like",
-                select_like.filter(|&v| v).map(|_| "1".to_string()),
+                if select_like.unwrap_or(false) {
+                    "1"
+                } else {
+                    "0"
+                },
             )
-            .csrf(csrf)
-            .build();
+            .push("cross_domain", "true")
+            .push("from_spmid", "")
+            .push("spmid", VIDEO_SPMID)
+            .push("statistics", STATISTICS);
+        let form = player_fields(form).csrf(csrf).build();
 
         self.client
             .post("https://api.bilibili.com/x/web-interface/coin/add", &form)
             .await
     }
 
-    /// 检查是否已给视频投币
+    /// Check whether coins have already been given to a video
     ///
     /// `GET https://api.bilibili.com/x/web-interface/archive/coins`
     ///
-    /// - `aid`: 稿件 avid
+    /// - `aid`: submission avid
     pub async fn has_coin(&self, aid: i64) -> Result<BiliResponse<HasCoinResult>, BiliError> {
         let params = Params::new().push_val("aid", aid);
         self.client
@@ -60,12 +76,12 @@ impl ActionClient {
             .await
     }
 
-    /// 点赞/取消点赞视频
+    /// Like/unlike a video
     ///
     /// `POST https://api.bilibili.com/x/web-interface/archive/like`
     ///
-    /// - `aid`: 稿件 avid
-    /// - `like`: true=点赞, false=取消点赞
+    /// - `aid`: submission avid
+    /// - `like`: true=like, false=unlike
     pub async fn like_video(
         &self,
         aid: i64,
@@ -77,8 +93,10 @@ impl ActionClient {
         let form = FormBuilder::new()
             .push_val("aid", aid)
             .push("like", like_val)
-            .csrf(csrf)
-            .build();
+            .push("from_spmid", "")
+            .push("spmid", VIDEO_SPMID)
+            .push("statistics", STATISTICS);
+        let form = player_fields(form).csrf(csrf).build();
 
         self.client
             .post(
@@ -88,11 +106,11 @@ impl ActionClient {
             .await
     }
 
-    /// 检查是否已点赞视频
+    /// Check whether a video has already been liked
     ///
     /// `GET https://api.bilibili.com/x/web-interface/archive/has/like`
     ///
-    /// - `aid`: 稿件 avid
+    /// - `aid`: submission avid
     pub async fn has_like(&self, aid: i64) -> Result<BiliResponse<HasLikeResult>, BiliError> {
         let params = Params::new().push_val("aid", aid);
         self.client
@@ -103,15 +121,20 @@ impl ActionClient {
             .await
     }
 
-    /// 一键三连 (点赞+投币+收藏)
+    /// One-click triple action (like + coin + favorite)
     ///
     /// `POST https://api.bilibili.com/x/web-interface/archive/like/triple`
     ///
-    /// - `aid`: 稿件 avid
+    /// - `aid`: submission avid
     pub async fn triple(&self, aid: i64) -> Result<BiliResponse<TripleResult>, BiliError> {
         let csrf = self.client.csrf()?;
 
-        let form = FormBuilder::new().push_val("aid", aid).csrf(csrf).build();
+        let form = FormBuilder::new()
+            .push_val("aid", aid)
+            .push("from_spmid", "")
+            .push("spmid", VIDEO_SPMID)
+            .push("statistics", STATISTICS);
+        let form = player_fields(form).csrf(csrf).build();
 
         self.client
             .post(
@@ -122,24 +145,28 @@ impl ActionClient {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct CoinResult {
     pub like: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HasCoinResult {
     pub multiply: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct HasLikeResult {
     pub like: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct TripleResult {

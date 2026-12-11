@@ -1,16 +1,15 @@
 //! Command-line interface: argument definitions and dispatch.
 //!
-//! Compiled only with the `cli` feature. [`main_flow`] contains everything
-//! the `cli/bin/bili.rs` entry point does beyond argument parsing, so the
-//! binary stays thin.
-//!
-//! The whole CLI lives here — argument parsing, dispatch, result rendering,
-//! the QR login flow and the download engine it drives ([`download`]).
+//! [`main_flow`] contains everything the `bili` binary does beyond argument
+//! parsing, so `src/cli/main.rs` stays thin. This module is compiled only with
+//! the `cli` feature, so library users never pull in `clap`, `clap_complete`
+//! or `qrcode`.
 
 use self::args::parse_fids;
 use self::download::DownloadOptions;
 use self::output::OutputMode;
 use crate::BiliClient;
+use crate::video::VideoRef;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::generate;
 use qrcode::QrCode;
@@ -18,7 +17,6 @@ use qrcode::types::EcLevel;
 
 pub mod args;
 pub mod download;
-pub mod login_flow;
 pub mod output;
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -52,7 +50,7 @@ enum CommentSort {
     Time,
     #[value(name = "like", alias = "2")]
     Like,
-    /// 按回复数；懒加载接口不支持该排序，会按热度返回
+    /// By reply count; the lazy-load endpoint ignores this sort and falls back to popularity.
     #[value(name = "reply", alias = "3")]
     Reply,
 }
@@ -399,7 +397,8 @@ enum Action {
         #[arg(long)]
         bvid: String,
     },
-    /// Remove a video from watch later [options: --aid|--viewed]
+    /// Remove a video from watch later [requires: --aid|--viewed]
+    #[command(group = clap::ArgGroup::new("toview_del_target").required(true).args(["aid", "viewed"]))]
     ToviewDel {
         #[arg(long)]
         aid: Option<i64>,
@@ -444,7 +443,7 @@ enum Action {
         /// Which part of a multi-part video (default 1)
         #[arg(long)]
         page: Option<i64>,
-        /// UP主 mid (optional)
+        /// Uploader mid (optional)
         #[arg(long)]
         up_mid: Option<i64>,
     },
@@ -550,7 +549,7 @@ async fn run(
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     match action {
         Action::Info { bvid } => {
-            let resp = client.video().info(None, Some(bvid)).await?;
+            let resp = client.video().info(VideoRef::Bvid(bvid)).await?;
             Ok(serde_json::to_value(resp)?)
         }
         Action::Popular { pn, ps } => {
@@ -558,7 +557,7 @@ async fn run(
             Ok(serde_json::to_value(resp)?)
         }
         Action::Related { bvid } => {
-            let resp = client.video().related(None, Some(bvid)).await?;
+            let resp = client.video().related(VideoRef::Bvid(bvid)).await?;
             Ok(serde_json::to_value(resp)?)
         }
         Action::Rcmd { ps } => {
@@ -588,9 +587,9 @@ async fn run(
         Action::Followings { mid, pn, ps } => {
             let mid = match mid {
                 Some(mid) => *mid,
-                None => client.user().get_current_uid()?,
+                None => client.current_uid()?,
             };
-            let resp = client.user().followings(mid, *ps, *pn).await?;
+            let resp = client.user().followings(mid, *pn, *ps).await?;
             Ok(serde_json::to_value(resp)?)
         }
         Action::Follow { fid } => {
@@ -740,7 +739,7 @@ async fn run(
         Action::FavList { mid } => {
             let mid = match mid {
                 Some(mid) => *mid,
-                None => client.user().get_current_uid()?,
+                None => client.current_uid()?,
             };
             let result = client.fav().folder_list(mid).await?;
             Ok(serde_json::to_value(result)?)
@@ -748,7 +747,7 @@ async fn run(
         Action::FavItems { media_id, pn, ps } => {
             let result = client
                 .fav()
-                .resource_list(*media_id, None, None, None, *ps, *pn, None)
+                .resource_list(*media_id, None, None, None, *pn, *ps, None)
                 .await?;
             Ok(serde_json::to_value(result)?)
         }
@@ -803,7 +802,7 @@ async fn run(
             Ok(serde_json::to_value(resp)?)
         }
         Action::Danmaku { bvid, page, limit } => {
-            let (_, cid) = download::resolve_for_page(client, bvid, *page).await?;
+            let (_, cid) = client.video().resolve_for_page(bvid, *page).await?;
             let max_seg = limit.unwrap_or(10);
             let elems = client.danmaku().all_segments(cid, max_seg).await?;
             Ok(serde_json::to_value(elems)?)
@@ -815,7 +814,7 @@ async fn run(
             mode,
             progress,
         } => {
-            let (aid, cid) = download::resolve_for_page(client, bvid, *page).await?;
+            let (aid, cid) = client.video().resolve_for_page(bvid, *page).await?;
             let mode_val = match mode.as_ref().unwrap_or(&DanmakuMode::Normal) {
                 DanmakuMode::Normal => 1,
                 DanmakuMode::Bottom => 4,
@@ -823,14 +822,13 @@ async fn run(
             };
             let resp = client
                 .danmaku()
-                .send(
+                .send(crate::danmaku::DanmakuSendRequest {
+                    video: VideoRef::Aid(aid),
                     cid,
                     message,
-                    mode_val,
-                    progress.unwrap_or(0),
-                    Some(aid),
-                    None,
-                )
+                    mode: mode_val,
+                    progress: progress.unwrap_or(0),
+                })
                 .await?;
             Ok(serde_json::to_value(resp)?)
         }
@@ -878,7 +876,7 @@ async fn run(
             Ok(serde_json::to_value(resp)?)
         }
         Action::Login => {
-            login_flow::qr_login(client, render_qr, |msg| eprintln!("{msg}")).await?;
+            crate::login::qr_login(client, render_qr, |msg| eprintln!("{msg}")).await?;
             Ok(serde_json::json!({"status": "success"}))
         }
         Action::Like { bvid } => {
@@ -897,12 +895,12 @@ async fn run(
             Ok(serde_json::to_value(resp)?)
         }
         Action::Subtitle { bvid, page } => {
-            let (_, cid) = download::resolve_for_page(client, bvid, *page).await?;
+            let (_, cid) = client.video().resolve_for_page(bvid, *page).await?;
             let result = client.subtitle().list(None, Some(bvid), cid).await?;
             Ok(serde_json::to_value(result)?)
         }
         Action::SubtitleSummary { bvid, page, up_mid } => {
-            let (_, cid) = download::resolve_for_page(client, bvid, *page).await?;
+            let (_, cid) = client.video().resolve_for_page(bvid, *page).await?;
             let result = client
                 .subtitle()
                 .summary(None, Some(bvid), cid, *up_mid)
@@ -992,11 +990,17 @@ async fn run(
         } => {
             let cid = match cid {
                 Some(c) => *c,
-                None => download::resolve_for_page(client, bvid, *page).await?.1,
+                None => client.video().resolve_for_page(bvid, *page).await?.1,
             };
             let resp = client
                 .video()
-                .playurl(None, Some(bvid), cid, *qn, *fnval, *fourk)
+                .playurl(crate::video::PlayurlRequest {
+                    video: VideoRef::Bvid(bvid),
+                    cid,
+                    qn: *qn,
+                    fnval: *fnval,
+                    fourk: *fourk,
+                })
                 .await?;
             Ok(serde_json::to_value(resp)?)
         }
@@ -1021,9 +1025,9 @@ async fn run(
 
 /// Print the QR code as dense unicode blocks so it can be scanned from a
 /// terminal.
-fn render_qr(url: &str) -> Result<(), login_flow::LoginError> {
+fn render_qr(url: &str) -> Result<(), crate::login::LoginError> {
     let code = QrCode::with_error_correction_level(url.as_bytes(), EcLevel::L)
-        .map_err(|e| login_flow::LoginError::Render(e.to_string()))?;
+        .map_err(|e| crate::login::LoginError::Render(e.to_string()))?;
     println!("Scan the QR code below to login:");
     println!(
         "{}",
@@ -1063,8 +1067,11 @@ pub async fn main_flow(cli: Cli) -> i32 {
         }
     };
 
-    if let Some(cookies) = &cli.cookies {
-        client.parse_cookie_string(cookies);
+    if let Some(cookies) = &cli.cookies
+        && let Err(e) = client.parse_cookie_string(cookies)
+    {
+        eprintln!("Error parsing cookies: {e}");
+        return 1;
     }
 
     // Best-effort device cookie bootstrap: endpoints behind risk control may
@@ -1090,7 +1097,16 @@ pub async fn main_flow(cli: Cli) -> i32 {
         }
     };
 
-    output::print_value(&result, mode);
+    if let Err(e) = output::print_value(&result, mode) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            // The reader went away (e.g. `bili ... | head`); that is not an
+            // error worth reporting or a failure exit code.
+            return 0;
+        }
+        eprintln!("Error writing output: {e}");
+        client.flush_cookies();
+        return 1;
+    }
 
     // API 层面的错误（code != 0）也会走到这里；必须用非 0 退出码，
     // 否则脚本无法通过 `bili ... || ...` 判断失败。

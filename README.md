@@ -3,8 +3,33 @@
 
 ## 安装
 ```
-cargo install --git https://github.com/akirco/bili.git
+cargo install --git https://github.com/akirco/bili.git --features cli
 ```
+
+## TLS 后端
+
+`bili` 默认启用 `rustls`，并使用 **ring** 作为 crypto provider，不会编译 `aws-lc-rs`。`reqwest` 仍然设置 `default-features = false`。如果调用方想换 TLS 实现，需要关闭 default features，并重新启用需要的 API 模块：
+
+```toml
+# 使用平台 TLS（Linux OpenSSL / macOS Secure Transport / Windows SChannel）
+bili = { version = "0.1", default-features = false, features = ["video", "user", "native-tls"] }
+
+# 使用 rustls，但自己选择并安装 crypto provider
+bili = { version = "0.1", default-features = false, features = ["video", "rustls-no-provider"] }
+```
+
+`rustls-no-provider` 不会内置 provider，需要在构建客户端前安装。例如继续使用 `ring`：
+
+```rust
+#[allow(deprecated)] // ring hasn't implemented post-quantum key exchange
+rustls::crypto::ring::default_provider()
+    .install_default()
+    .expect("install rustls provider");
+```
+
+注意 rustls 从 0.23.48 起把 `ring::default_provider()` 标成了 deprecated（ring 不支持后量子算法），但默认的 `rustls` feature 仍然使用它；需要后量子算法时请改用 `rustls-no-provider` 并自行安装其他 provider。
+
+注意 Cargo feature 是叠加的：如果依赖树里其他 crate 打开了 reqwest 的 TLS feature，最终仍可能同时编译多个后端。`bili` 自身只使用 `BiliClientBuilder` 构建的客户端，因此实际生效的是 reqwest 在该次构建中选中的后端。
 
 
 ## 使用

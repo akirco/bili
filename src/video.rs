@@ -1,76 +1,103 @@
-use crate::client::{BiliClient, BiliClientInner, BiliResponse, Params};
+use crate::client::{ApiTransport, BiliResponse, Params};
+use crate::device;
 use crate::error::BiliError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub use crate::client::Mid;
+pub use crate::subtitle::{
+    VideoSubtitle, VideoSubtitleAuthor, VideoSubtitleItem, VideoSubtitleList,
+};
+
+/// Everything `VideoClient::playurl` needs.
+///
+/// A request struct keeps the six optional/required knobs readable; positional
+/// `playurl(aid, bvid, cid, qn, fnval, fourk)` was easy to call wrong.
+///
+/// ```
+/// use bili::video::{PlayurlRequest, VideoRef};
+///
+/// let request = PlayurlRequest::new(VideoRef::Bvid("BV1xx411c7mD"), 12345);
+/// assert_eq!(request.cid, 12345);
+/// assert_eq!(request.qn, None);
+/// ```
+#[derive(Clone, Debug)]
+pub struct PlayurlRequest<'a> {
+    /// Video to fetch (`aid` or `bvid`).
+    pub video: VideoRef<'a>,
+    /// Part cid.
+    pub cid: i64,
+    /// Quality (`qn`); the API default is 80 (1080P).
+    pub qn: Option<i64>,
+    /// Stream format bitmask (`fnval`); the API default is 16 (DASH).
+    pub fnval: Option<i64>,
+    /// Whether 4K is allowed (`fourk`: 0/1).
+    pub fourk: Option<i64>,
+}
+
+impl<'a> PlayurlRequest<'a> {
+    /// Start with just the required fields; all options default to `None`.
+    #[must_use]
+    pub fn new(video: VideoRef<'a>, cid: i64) -> Self {
+        Self {
+            video,
+            cid,
+            qn: None,
+            fnval: None,
+            fourk: None,
+        }
+    }
+}
+
+/// Append `aid` / `bvid` to a parameter list.
+fn push_video_ref(params: Params, video: VideoRef<'_>) -> Params {
+    match video {
+        VideoRef::Aid(aid) => params.push_val("aid", aid),
+        VideoRef::Bvid(bvid) => params.push("bvid", bvid),
+    }
+}
+
 #[derive(Clone)]
 pub struct VideoClient {
-    client: BiliClient,
+    client: Arc<ApiTransport>,
 }
 
 impl VideoClient {
-    pub(crate) fn new(inner: Arc<BiliClientInner>) -> Self {
-        Self {
-            client: BiliClient { inner },
-        }
+    pub(crate) fn new(inner: Arc<ApiTransport>) -> Self {
+        Self { client: inner }
     }
 
-    /// 获取视频详细信息 (web端)
+    /// Get detailed video info (web).
     ///
     /// `GET https://api.bilibili.com/x/web-interface/view`
     ///
-    /// - `aid`: 稿件 avid (与 bvid 任选一个)
-    /// - `bvid`: 稿件 bvid (与 aid 任选一个)
-    pub async fn info(
-        &self,
-        aid: Option<i64>,
-        bvid: Option<&str>,
-    ) -> Result<BiliResponse<VideoInfo>, BiliError> {
-        let mut params = Params::new();
-        if let Some(a) = aid {
-            params = params.push_val("aid", a);
-        }
-        if let Some(b) = bvid {
-            params = params.push("bvid", b);
-        }
+    /// - `video`: submission `aid` or `bvid`
+    pub async fn info(&self, video: VideoRef<'_>) -> Result<BiliResponse<VideoInfo>, BiliError> {
+        let params = push_video_ref(Params::new(), video);
         self.client
             .get("https://api.bilibili.com/x/web-interface/view", params)
             .await
     }
 
-    /// 获取视频流地址 (web端, Wbi签名)
+    /// Get video stream URLs (web, Wbi-signed).
     ///
     /// `GET https://api.bilibili.com/x/player/wbi/playurl`
     ///
-    /// - `aid`: 稿件 avid (与 bvid 任选一个)
-    /// - `bvid`: 稿件 bvid (与 aid 任选一个)
-    /// - `cid`: 视频 cid
-    /// - `qn`: 视频清晰度 (默认80=1080P, DASH格式时无效)
-    ///   - 16=360P, 32=480P, 64=720P, 74=720P60, 80=1080P, 112=1080P+, 116=1080P60, 120=4K, 125=HDR, 126=杜比视界, 127=8K
-    /// - `fnval`: 视频流格式标识 (默认16=DASH)
-    ///   - 1=MP4, 16=DASH, 64=HDR, 128=4K, 256=杜比音频, 512=杜比视界, 1024=8K, 2048=AV1, 4048=所有DASH
-    /// - `fourk`: 是否允许4K (0=否, 1=是)
+    /// `request` holds the submission reference, cid, quality, and all other
+    /// parameters, avoiding mistakes from a long positional argument list.
     pub async fn playurl(
         &self,
-        aid: Option<i64>,
-        bvid: Option<&str>,
-        cid: i64,
-        qn: Option<i64>,
-        fnval: Option<i64>,
-        fourk: Option<i64>,
+        request: PlayurlRequest<'_>,
     ) -> Result<BiliResponse<VideoUrlResult>, BiliError> {
-        let mut params = Params::new();
-        if let Some(a) = aid {
-            params = params.push_val("avid", a);
-        }
-        if let Some(b) = bvid {
-            params = params.push("bvid", b);
-        }
-        params = params.push_val("cid", cid);
-        params = params.push_val("qn", qn.unwrap_or(80));
-        params = params.push_val("fnval", fnval.unwrap_or(16));
+        let mut params = match request.video {
+            VideoRef::Aid(aid) => Params::new().push_val("avid", aid),
+            VideoRef::Bvid(bvid) => Params::new().push("bvid", bvid),
+        };
+        params = params.push_val("cid", request.cid);
+        params = params.push_val("qn", request.qn.unwrap_or(80));
+        params = params.push_val("fnval", request.fnval.unwrap_or(16));
         params = params.push("fnver", "0");
-        if let Some(f) = fourk {
+        if let Some(f) = request.fourk {
             params = params.push_val("fourk", f);
         }
 
@@ -79,43 +106,36 @@ impl VideoClient {
             .await
     }
 
-    /// 获取当前热门视频列表
+    /// Get the current popular video list.
     ///
     /// `GET https://api.bilibili.com/x/web-interface/popular`
     ///
-    /// - `pn`: 页码 (默认1)
-    /// - `ps`: 每页项数 (默认20)
+    /// - `pn`: page number (default 1)
+    /// - `ps`: items per page (default 20)
     pub async fn popular(
         &self,
         pn: Option<i64>,
         ps: Option<i64>,
     ) -> Result<BiliResponse<VideoHotResult>, BiliError> {
         let params = Params::new()
+            .push_val("ps", ps.unwrap_or(20))
             .push_val("pn", pn.unwrap_or(1))
-            .push_val("ps", ps.unwrap_or(20));
+            .push("web_location", "333.934");
         self.client
-            .get("https://api.bilibili.com/x/web-interface/popular", params)
+            .wbi_get("https://api.bilibili.com/x/web-interface/popular", params)
             .await
     }
 
-    /// 获取相关推荐视频
+    /// Get related videos.
     ///
     /// `GET https://api.bilibili.com/x/web-interface/archive/related`
     ///
-    /// - `aid`: 稿件 avid (与 bvid 任选一个)
-    /// - `bvid`: 稿件 bvid (与 aid 任选一个)
+    /// - `video`: submission `aid` or `bvid`
     pub async fn related(
         &self,
-        aid: Option<i64>,
-        bvid: Option<&str>,
+        video: VideoRef<'_>,
     ) -> Result<BiliResponse<VideoRecommendResult>, BiliError> {
-        let mut params = Params::new();
-        if let Some(a) = aid {
-            params = params.push_val("aid", a);
-        }
-        if let Some(b) = bvid {
-            params = params.push("bvid", b);
-        }
+        let params = push_video_ref(Params::new(), video);
         self.client
             .get(
                 "https://api.bilibili.com/x/web-interface/archive/related",
@@ -124,18 +144,34 @@ impl VideoClient {
             .await
     }
 
-    /// 获取首页推荐视频
+    /// Get recommended videos from the homepage.
     ///
     /// `GET https://api.bilibili.com/x/web-interface/index/top/feed/rcmd`
     ///
-    /// - `fresh_type`: 刷新类型 (默认3)
-    /// - `ps`: 数量 (默认20)
+    /// - `fresh_type`: refresh type (default 3)
+    /// - `ps`: count (default 20)
     pub async fn rcmd(&self, ps: Option<i64>) -> Result<BiliResponse<VideoRcmdResult>, BiliError> {
         let params = Params::new()
-            .push("fresh_type", "3")
+            .push("web_location", "1430650")
+            .push("y_num", "4")
+            .push("fresh_type", "4")
             .push("feed_version", "V8")
+            .push("fresh_idx_1h", "1")
+            .push("fetch_row", "4")
             .push("fresh_idx", "1")
-            .push_val("ps", ps.unwrap_or(20));
+            .push("brush", "1")
+            .push("device", "win")
+            .push("homepage_ver", "1")
+            .push_val("ps", ps.unwrap_or(20))
+            .push("last_y_num", "5")
+            .push("screen", device::browser_resolution())
+            .push("seo_info", "")
+            .push("tt_exp", "")
+            .push("last_showlist", "")
+            .push_val(
+                "uniq_id",
+                rand::random_range(1_000_000_000_000_i64..10_000_000_000_000_i64),
+            );
         self.client
             .wbi_get(
                 "https://api.bilibili.com/x/web-interface/index/top/feed/rcmd",
@@ -144,16 +180,17 @@ impl VideoClient {
             .await
     }
 
-    /// 获取分区视频排行榜列表
+    /// Get the video ranking list for a category.
     ///
     /// `GET https://api.bilibili.com/x/web-interface/ranking/v2`
     ///
-    /// 该接口一次返回 100 条，且**不支持** `pn` / `ps` 参数，因此这里在客户端
-    /// 对结果做本地分页，保持 CLI 的 `--pn` / `--ps` 语义。
+    /// This endpoint returns 100 items at once and does **not** support `pn` /
+    /// `ps`, so the client paginates locally to keep the CLI's `--pn` / `--ps`
+    /// semantics.
     ///
-    /// - `pn`: 页码 (默认1)
-    /// - `ps`: 每页项数 (默认20)
-    /// - `rid`: 目标分区 tid (默认0=全站, 仅支持主分区)
+    /// - `pn`: page number (default 1)
+    /// - `ps`: items per page (default 20)
+    /// - `rid`: target region tid (default 0 = all sites, main regions only)
     pub async fn hot(
         &self,
         pn: Option<i64>,
@@ -194,9 +231,39 @@ impl VideoClient {
     ///
     /// Propagates request errors, or returns [`BiliError::NullData`] when the
     /// endpoint returns no data.
-    pub async fn resolve_bvid(&self, bvid: &str) -> Result<(i64, i64), BiliError> {
+    pub async fn resolve_ids_from_bvid(&self, bvid: &str) -> Result<(i64, i64), BiliError> {
         let ids = self.resolve_ids(bvid).await?;
         Ok((ids.aid, ids.cid))
+    }
+
+    /// Old name for [`Self::resolve_ids_from_bvid`]; the name said "bvid" but
+    /// returned two ids, which was easy to misread.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::resolve_ids_from_bvid`].
+    #[deprecated(note = "use VideoClient::resolve_ids_from_bvid()")]
+    pub async fn resolve_bvid(&self, bvid: &str) -> Result<(i64, i64), BiliError> {
+        self.resolve_ids_from_bvid(bvid).await
+    }
+
+    /// Resolve `(aid, cid)` for a specific part, defaulting to the first part.
+    ///
+    /// # Errors
+    ///
+    /// Propagates request errors, or returns [`BiliError::NoSuchPage`] when
+    /// `page` is not part of the video.
+    pub async fn resolve_for_page(
+        &self,
+        bvid: &str,
+        page: Option<i64>,
+    ) -> Result<(i64, i64), BiliError> {
+        let ids = self.resolve_ids(bvid).await?;
+        let cid = match page {
+            Some(p) => ids.cid_of_page(p).ok_or(BiliError::NoSuchPage(p))?,
+            None => ids.cid,
+        };
+        Ok((ids.aid, cid))
     }
 
     /// Resolve a video's `cid` from either an `aid` or a `bvid`.
@@ -263,6 +330,541 @@ fn paginate_hot(
             .collect();
     }
     resp
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoDescV2 {
+    pub raw_text: String,
+    pub r#type: i64,
+    pub biz_id: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoArgueInfo {
+    pub argue_link: String,
+    pub argue_msg: String,
+    pub argue_type: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoVipLabel {
+    pub path: String,
+    pub text: String,
+    pub label_theme: String,
+    pub text_color: String,
+    pub bg_style: i64,
+    pub bg_color: String,
+    pub border_color: String,
+    pub use_img_label: bool,
+    pub img_label_uri_hans: String,
+    pub img_label_uri_hant: String,
+    pub img_label_uri_hans_static: String,
+    pub img_label_uri_hant_static: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoVip {
+    pub r#type: i64,
+    pub status: i64,
+    pub due_date: i64,
+    pub vip_pay_type: i64,
+    pub theme_type: i64,
+    pub label: VideoVipLabel,
+    pub avatar_subscript: i64,
+    pub nickname_color: String,
+    pub role: i64,
+    pub avatar_subscript_url: String,
+    pub tv_vip_status: i64,
+    pub tv_vip_pay_type: i64,
+    pub tv_due_date: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoOfficial {
+    pub role: i64,
+    pub title: String,
+    pub desc: String,
+    pub r#type: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoStaff {
+    pub mid: Mid,
+    pub title: String,
+    pub name: String,
+    pub face: String,
+    pub vip: VideoVip,
+    pub official: VideoOfficial,
+    pub follower: i64,
+    pub label_style: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoHonor {
+    pub aid: i64,
+    pub r#type: i64,
+    pub desc: String,
+    pub weekly_recommend_num: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoHonorReply {
+    pub honor: Vec<VideoHonor>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoUserGarb {
+    pub url_image_ani_cut: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // mirrors the upstream API shape
+pub struct VideoInfo {
+    pub bvid: String,
+    pub aid: i64,
+    pub videos: i64,
+    pub tid: i64,
+    pub tid_v2: i64,
+    pub tname: String,
+    pub tname_v2: String,
+    pub copyright: i64,
+    pub pic: String,
+    pub title: String,
+    pub pubdate: i64,
+    pub ctime: i64,
+    pub desc: String,
+    pub desc_v2: Option<Vec<VideoDescV2>>,
+    pub state: i64,
+    pub duration: i64,
+    pub forward: Option<i64>,
+    pub mission_id: Option<i64>,
+    pub redirect_url: Option<String>,
+    pub rights: VideoRights,
+    pub owner: VideoOwner,
+    pub stat: VideoStat,
+    pub argue_info: VideoArgueInfo,
+    pub dynamic: String,
+    pub cid: i64,
+    pub dimension: VideoDimension,
+    pub premiere: Option<serde_json::Value>,
+    pub teenage_mode: i64,
+    pub is_chargeable_season: bool,
+    pub is_story: bool,
+    pub is_upower_exclusive: bool,
+    pub is_upower_play: bool,
+    pub is_upower_preview: bool,
+    pub no_cache: bool,
+    pub pages: Vec<VideoPage>,
+    pub subtitle: VideoSubtitle,
+    pub staff: Option<Vec<VideoStaff>>,
+    pub is_season_display: bool,
+    pub user_garb: VideoUserGarb,
+    pub honor_reply: VideoHonorReply,
+    pub like_icon: String,
+    pub need_jump_bv: bool,
+    pub disable_show_up_info: bool,
+    pub is_story_play: i64,
+    pub is_view_self: bool,
+    pub enable_vt: Option<i64>,
+    pub vt_display: Option<String>,
+    pub is_upower_exclusive_with_qa: Option<bool>,
+}
+
+/// Video reference, returned by [`crate::video::VideoClient::resolve_ids`].
+///
+/// `cid` is the cid of the first part; for multi-part videos use
+/// [`VideoIds::cid_of_page`] to reach the others.
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoIds {
+    /// Submission avid
+    pub aid: i64,
+    /// cid of the first part
+    pub cid: i64,
+    /// All parts
+    pub pages: Vec<VideoPage>,
+}
+
+impl VideoIds {
+    /// Get the cid of the given part (1-based).
+    #[must_use]
+    pub fn cid_of_page(&self, page: i64) -> Option<i64> {
+        self.pages.iter().find(|p| p.page == page).map(|p| p.cid)
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoHotResult {
+    pub list: Vec<VideoHotItem>,
+    pub note: Option<String>,
+}
+
+/// Popular video item
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoHotItem {
+    pub aid: i64,
+    pub bvid: String,
+    pub title: String,
+    pub pic: String,
+    pub desc: String,
+    pub duration: i64,
+    pub owner: VideoOwner,
+    pub stat: VideoStat,
+    pub pubdate: i64,
+    pub tname: String,
+    pub r#type: i64,
+    pub goto: String,
+    pub uri: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRankPage {
+    pub num: i64,
+    pub size: i64,
+    pub count: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRecommendItem {
+    pub aid: i64,
+    pub bvid: String,
+    pub cid: i64,
+    pub title: String,
+    pub pic: String,
+    pub desc: String,
+    /// Actual duration in seconds (number); old docs showed a string.
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
+    pub duration: i64,
+    pub pubdate: i64,
+    pub tname: String,
+    pub owner: Option<VideoOwner>,
+    pub stat: Option<VideoStat>,
+    pub r#type: Option<i64>,
+    // 以下字段在旧文档/部分响应中存在，保留兼容。
+    pub url: Option<String>,
+    pub author: Option<String>,
+    pub mid: Option<Mid>,
+    pub play: Option<i64>,
+    pub danmaku: Option<i64>,
+    pub is_live_playback: Option<bool>,
+    pub is_follow: Option<bool>,
+    pub is_upower_exclusive: Option<bool>,
+    pub cnt_info: Option<VideoStat>,
+}
+
+/// The `data` of `x/web-interface/archive/related` is directly the array of
+/// recommended videos.
+pub type VideoRecommendResult = Vec<VideoRecommendItem>;
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoUrlResult {
+    #[serde(default)]
+    pub v_voucher: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub quality: i64,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub timelength: i64,
+    #[serde(default)]
+    pub accept_format: String,
+    #[serde(default)]
+    pub accept_description: Vec<String>,
+    #[serde(default)]
+    pub accept_quality: Vec<i64>,
+    #[serde(default)]
+    pub video_codecid: i64,
+    #[serde(default)]
+    pub seek_param: String,
+    #[serde(default)]
+    pub seek_type: String,
+    pub durl: Vec<VideoUrlItem>,
+    #[serde(default)]
+    pub dash: Option<DashStream>,
+    #[serde(default)]
+    pub support_formats: Vec<SupportFormat>,
+    #[serde(default)]
+    pub high_format: Option<serde_json::Value>,
+    #[serde(default)]
+    pub last_play_time: i64,
+    #[serde(default)]
+    pub last_play_cid: i64,
+    #[serde(default)]
+    pub cur_language: String,
+}
+
+/// Supported play formats
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct SupportFormat {
+    pub quality: i64,
+    pub format: String,
+    pub new_description: String,
+    pub display_desc: String,
+    pub superscript: String,
+    pub codecs: Vec<String>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct DashStream {
+    pub duration: i64,
+    pub min_buffer_time: f64,
+    pub video: Vec<DashVideoItem>,
+    pub audio: Vec<DashAudioItem>,
+    #[serde(default)]
+    pub dolby: Option<DashDolby>,
+    #[serde(default)]
+    pub flac: Option<DashFlac>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct DashVideoItem {
+    pub id: i64,
+    pub base_url: String,
+    #[serde(default)]
+    pub backup_url: Vec<String>,
+    pub bandwidth: i64,
+    pub mime_type: String,
+    pub codecs: String,
+    pub width: i64,
+    pub height: i64,
+    pub frame_rate: String,
+    pub codecid: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct DashAudioItem {
+    pub id: i64,
+    pub base_url: String,
+    #[serde(default)]
+    pub backup_url: Vec<String>,
+    pub bandwidth: i64,
+    pub mime_type: String,
+    pub codecs: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct DashDolby {
+    #[serde(default)]
+    pub audio: Option<Vec<DashAudioItem>>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct DashFlac {
+    pub audio: Option<DashAudioItem>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoUrlItem {
+    pub order: i64,
+    pub length: i64,
+    pub size: i64,
+    pub ahead: String,
+    pub vhead: String,
+    pub url: String,
+    pub backup_url: Vec<String>,
+}
+
+/// Homepage recommended video list
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRcmdResult {
+    pub item: Vec<VideoRcmdItem>,
+}
+
+/// Homepage recommended video item
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRcmdItem {
+    pub id: i64,
+    pub bvid: String,
+    pub title: String,
+    pub pic: String,
+    pub desc: String,
+    pub duration: i64,
+    pub owner: Option<VideoOwner>,
+    pub stat: Option<VideoStat>,
+    pub goto: String,
+    pub uri: String,
+    pub r#type: i64,
+    pub jump: Option<VideoRcmdJump>,
+}
+
+/// Recommended video jump info
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRcmdJump {
+    pub goto: String,
+    pub uri: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoRights {
+    pub bp: i64,
+    pub elec: i64,
+    pub download: i64,
+    pub movie: i64,
+    pub pay: i64,
+    pub hd5: i64,
+    pub no_reprint: i64,
+    pub autoplay: i64,
+    pub ugc_pay: i64,
+    pub is_cooperation: i64,
+    pub ugc_pay_preview: i64,
+    pub no_background: i64,
+    pub clean_mode: i64,
+    pub is_stein_gate: i64,
+    pub is_360: i64,
+    pub no_share: i64,
+    pub arc_pay: i64,
+    pub free_watch: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoOwner {
+    pub mid: Mid,
+    pub name: String,
+    pub face: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoStat {
+    pub aid: i64,
+    pub view: i64,
+    pub danmaku: i64,
+    pub reply: i64,
+    pub favorite: i64,
+    pub coin: i64,
+    pub share: i64,
+    pub now_rank: i64,
+    pub his_rank: i64,
+    pub like: i64,
+    #[serde(default)]
+    pub dislike: i64,
+    pub evaluation: String,
+    pub vt: i64,
+    #[serde(default)]
+    pub vv: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoDimension {
+    pub width: i64,
+    pub height: i64,
+    pub rotate: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct VideoPage {
+    pub cid: i64,
+    pub page: i64,
+    pub from: String,
+    pub part: String,
+    pub duration: i64,
+    pub vid: String,
+    pub weblink: String,
+    pub dimension: Option<VideoDimension>,
+    pub ctime: Option<i64>,
+}
+
+/// Reference to a video by either `aid` or `bvid`.
+///
+/// Using an enum instead of `(Option<i64>, Option<&str>)` makes the
+/// "exactly one of aid/bvid" rule compile-time checked.
+///
+/// ```
+/// use bili::video::VideoRef;
+///
+/// let by_bvid = VideoRef::Bvid("BV1xx411c7mD");
+/// let by_aid = VideoRef::Aid(170_001);
+/// assert!(matches!(by_bvid, VideoRef::Bvid(_)));
+/// assert!(matches!(by_aid, VideoRef::Aid(_)));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRef<'a> {
+    /// Numeric `aid` (`avid`).
+    Aid(i64),
+    /// `BV` id.
+    Bvid(&'a str),
+}
+
+impl<'a> VideoRef<'a> {
+    /// The numeric id, if this reference is an `aid`.
+    #[must_use]
+    pub fn aid(self) -> Option<i64> {
+        match self {
+            Self::Aid(aid) => Some(aid),
+            Self::Bvid(_) => None,
+        }
+    }
+
+    /// The `BV` id, if this reference is a `bvid`.
+    #[must_use]
+    pub fn bvid(self) -> Option<&'a str> {
+        match self {
+            Self::Aid(_) => None,
+            Self::Bvid(bvid) => Some(bvid),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -333,511 +935,4 @@ mod tests {
         assert_eq!(ids.cid_of_page(2), Some(20));
         assert_eq!(ids.cid_of_page(3), None);
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoDescV2 {
-    pub raw_text: String,
-    pub r#type: i64,
-    pub biz_id: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRights {
-    pub bp: i64,
-    pub elec: i64,
-    pub download: i64,
-    pub movie: i64,
-    pub pay: i64,
-    pub hd5: i64,
-    pub no_reprint: i64,
-    pub autoplay: i64,
-    pub ugc_pay: i64,
-    pub is_cooperation: i64,
-    pub ugc_pay_preview: i64,
-    pub no_background: i64,
-    pub clean_mode: i64,
-    pub is_stein_gate: i64,
-    pub is_360: i64,
-    pub no_share: i64,
-    pub arc_pay: i64,
-    pub free_watch: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoOwner {
-    pub mid: i64,
-    pub name: String,
-    pub face: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoStat {
-    pub aid: i64,
-    pub view: i64,
-    pub danmaku: i64,
-    pub reply: i64,
-    pub favorite: i64,
-    pub coin: i64,
-    pub share: i64,
-    pub now_rank: i64,
-    pub his_rank: i64,
-    pub like: i64,
-    #[serde(default)]
-    pub dislike: i64,
-    pub evaluation: String,
-    pub vt: i64,
-    #[serde(default)]
-    pub vv: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoArgueInfo {
-    pub argue_link: String,
-    pub argue_msg: String,
-    pub argue_type: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoDimension {
-    pub width: i64,
-    pub height: i64,
-    pub rotate: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoPage {
-    pub cid: i64,
-    pub page: i64,
-    pub from: String,
-    pub part: String,
-    pub duration: i64,
-    pub vid: String,
-    pub weblink: String,
-    pub dimension: Option<VideoDimension>,
-    pub ctime: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoSubtitleAuthor {
-    pub mid: i64,
-    pub name: String,
-    pub sex: String,
-    pub face: String,
-    pub sign: String,
-    pub rank: i64,
-    pub birthday: i64,
-    pub is_fake_account: i64,
-    pub is_deleted: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoSubtitleList {
-    pub id: i64,
-    pub lan: String,
-    pub lan_doc: String,
-    pub is_lock: bool,
-    #[serde(default)]
-    pub author_mid: Option<i64>,
-    pub subtitle_url: String,
-    pub author: VideoSubtitleAuthor,
-    pub r#type: Option<i64>,
-    pub id_str: Option<String>,
-    pub ai_type: Option<i64>,
-    pub ai_status: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoSubtitle {
-    pub allow_submit: bool,
-    /// 语言的默认信息
-    pub lan: String,
-    pub lan_doc: String,
-    /// 字幕列表（接口字段名为 `subtitles`）
-    #[serde(rename = "subtitles")]
-    pub list: Vec<VideoSubtitleList>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoVipLabel {
-    pub path: String,
-    pub text: String,
-    pub label_theme: String,
-    pub text_color: String,
-    pub bg_style: i64,
-    pub bg_color: String,
-    pub border_color: String,
-    pub use_img_label: bool,
-    pub img_label_uri_hans: String,
-    pub img_label_uri_hant: String,
-    pub img_label_uri_hans_static: String,
-    pub img_label_uri_hant_static: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoVip {
-    pub r#type: i64,
-    pub status: i64,
-    pub due_date: i64,
-    pub vip_pay_type: i64,
-    pub theme_type: i64,
-    pub label: VideoVipLabel,
-    pub avatar_subscript: i64,
-    pub nickname_color: String,
-    pub role: i64,
-    pub avatar_subscript_url: String,
-    pub tv_vip_status: i64,
-    pub tv_vip_pay_type: i64,
-    pub tv_due_date: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoOfficial {
-    pub role: i64,
-    pub title: String,
-    pub desc: String,
-    pub r#type: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoStaff {
-    pub mid: i64,
-    pub title: String,
-    pub name: String,
-    pub face: String,
-    pub vip: VideoVip,
-    pub official: VideoOfficial,
-    pub follower: i64,
-    pub label_style: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoHonor {
-    pub aid: i64,
-    pub r#type: i64,
-    pub desc: String,
-    pub weekly_recommend_num: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoHonorReply {
-    pub honor: Vec<VideoHonor>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoUserGarb {
-    pub url_image_ani_cut: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-#[allow(clippy::struct_excessive_bools)] // mirrors the upstream API shape
-pub struct VideoInfo {
-    pub bvid: String,
-    pub aid: i64,
-    pub videos: i64,
-    pub tid: i64,
-    pub tid_v2: i64,
-    pub tname: String,
-    pub tname_v2: String,
-    pub copyright: i64,
-    pub pic: String,
-    pub title: String,
-    pub pubdate: i64,
-    pub ctime: i64,
-    pub desc: String,
-    pub desc_v2: Option<Vec<VideoDescV2>>,
-    pub state: i64,
-    pub duration: i64,
-    pub forward: Option<i64>,
-    pub mission_id: Option<i64>,
-    pub redirect_url: Option<String>,
-    pub rights: VideoRights,
-    pub owner: VideoOwner,
-    pub stat: VideoStat,
-    pub argue_info: VideoArgueInfo,
-    pub dynamic: String,
-    pub cid: i64,
-    pub dimension: VideoDimension,
-    pub premiere: Option<serde_json::Value>,
-    pub teenage_mode: i64,
-    pub is_chargeable_season: bool,
-    pub is_story: bool,
-    pub is_upower_exclusive: bool,
-    pub is_upower_play: bool,
-    pub is_upower_preview: bool,
-    pub no_cache: bool,
-    pub pages: Vec<VideoPage>,
-    pub subtitle: VideoSubtitle,
-    pub staff: Option<Vec<VideoStaff>>,
-    pub is_season_display: bool,
-    pub user_garb: VideoUserGarb,
-    pub honor_reply: VideoHonorReply,
-    pub like_icon: String,
-    pub need_jump_bv: bool,
-    pub disable_show_up_info: bool,
-    pub is_story_play: i64,
-    pub is_view_self: bool,
-    pub enable_vt: Option<i64>,
-    pub vt_display: Option<String>,
-    pub is_upower_exclusive_with_qa: Option<bool>,
-}
-
-/// 视频标识，由 [`crate::BiliClient::resolve_video_ids`] 返回。
-///
-/// `cid` 为第一个分P 的 cid；多P 视频可用 [`VideoIds::cid_of_page`] 获取其它分P。
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoIds {
-    /// 稿件 avid
-    pub aid: i64,
-    /// 第一个分P 的 cid
-    pub cid: i64,
-    /// 全部分P
-    pub pages: Vec<VideoPage>,
-}
-
-impl VideoIds {
-    /// 获取指定分P（从 1 开始）的 cid。
-    #[must_use]
-    pub fn cid_of_page(&self, page: i64) -> Option<i64> {
-        self.pages.iter().find(|p| p.page == page).map(|p| p.cid)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoHotResult {
-    pub list: Vec<VideoHotItem>,
-    pub note: Option<String>,
-}
-
-/// 热门视频条目
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoHotItem {
-    pub aid: i64,
-    pub bvid: String,
-    pub title: String,
-    pub pic: String,
-    pub desc: String,
-    pub duration: i64,
-    pub owner: VideoOwner,
-    pub stat: VideoStat,
-    pub pubdate: i64,
-    pub tname: String,
-    pub r#type: i64,
-    pub goto: String,
-    pub uri: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRankPage {
-    pub num: i64,
-    pub size: i64,
-    pub count: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRecommendItem {
-    pub aid: i64,
-    pub bvid: String,
-    pub cid: i64,
-    pub title: String,
-    pub pic: String,
-    pub desc: String,
-    /// 实际接口返回秒数（数字），文档旧示例给的是字符串，故保留原始 JSON。
-    pub duration: serde_json::Value,
-    pub pubdate: i64,
-    pub tname: String,
-    pub owner: Option<VideoOwner>,
-    pub stat: Option<VideoStat>,
-    pub r#type: Option<i64>,
-    // 以下字段在旧文档/部分响应中存在，保留兼容。
-    pub url: Option<String>,
-    pub author: Option<String>,
-    pub mid: Option<i64>,
-    pub play: Option<i64>,
-    pub danmaku: Option<i64>,
-    pub is_live_playback: Option<bool>,
-    pub is_follow: Option<bool>,
-    pub is_upower_exclusive: Option<bool>,
-    pub cnt_info: Option<VideoStat>,
-}
-
-/// `x/web-interface/archive/related` 的 `data` 直接就是推荐视频数组。
-pub type VideoRecommendResult = Vec<VideoRecommendItem>;
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoUrlResult {
-    #[serde(default)]
-    pub v_voucher: String,
-    #[serde(default)]
-    pub from: String,
-    #[serde(default)]
-    pub result: String,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub quality: i64,
-    #[serde(default)]
-    pub format: String,
-    #[serde(default)]
-    pub timelength: i64,
-    #[serde(default)]
-    pub accept_format: String,
-    #[serde(default)]
-    pub accept_description: Vec<String>,
-    #[serde(default)]
-    pub accept_quality: Vec<i64>,
-    #[serde(default)]
-    pub video_codecid: i64,
-    #[serde(default)]
-    pub seek_param: String,
-    #[serde(default)]
-    pub seek_type: String,
-    pub durl: Vec<VideoUrlItem>,
-    #[serde(default)]
-    pub dash: Option<DashStream>,
-    #[serde(default)]
-    pub support_formats: Vec<SupportFormat>,
-    #[serde(default)]
-    pub high_format: Option<serde_json::Value>,
-    #[serde(default)]
-    pub last_play_time: i64,
-    #[serde(default)]
-    pub last_play_cid: i64,
-    #[serde(default)]
-    pub cur_language: String,
-}
-
-/// 支持的播放格式
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct SupportFormat {
-    pub quality: i64,
-    pub format: String,
-    pub new_description: String,
-    pub display_desc: String,
-    pub superscript: String,
-    pub codecs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct DashStream {
-    pub duration: i64,
-    pub min_buffer_time: f64,
-    pub video: Vec<DashVideoItem>,
-    pub audio: Vec<DashAudioItem>,
-    #[serde(default)]
-    pub dolby: Option<DashDolby>,
-    #[serde(default)]
-    pub flac: Option<DashFlac>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct DashVideoItem {
-    pub id: i64,
-    pub base_url: String,
-    #[serde(default)]
-    pub backup_url: Vec<String>,
-    pub bandwidth: i64,
-    pub mime_type: String,
-    pub codecs: String,
-    pub width: i64,
-    pub height: i64,
-    pub frame_rate: String,
-    pub codecid: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct DashAudioItem {
-    pub id: i64,
-    pub base_url: String,
-    #[serde(default)]
-    pub backup_url: Vec<String>,
-    pub bandwidth: i64,
-    pub mime_type: String,
-    pub codecs: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct DashDolby {
-    #[serde(default)]
-    pub audio: Option<Vec<DashAudioItem>>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct DashFlac {
-    pub audio: Option<DashAudioItem>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoUrlItem {
-    pub order: i64,
-    pub length: i64,
-    pub size: i64,
-    pub ahead: String,
-    pub vhead: String,
-    pub url: String,
-    pub backup_url: Vec<String>,
-}
-
-/// 首页推荐视频列表
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRcmdResult {
-    pub item: Vec<VideoRcmdItem>,
-}
-
-/// 首页推荐视频条目
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRcmdItem {
-    pub id: i64,
-    pub bvid: String,
-    pub title: String,
-    pub pic: String,
-    pub desc: String,
-    pub duration: i64,
-    pub owner: Option<VideoOwner>,
-    pub stat: Option<VideoStat>,
-    pub goto: String,
-    pub uri: String,
-    pub r#type: i64,
-    pub jump: Option<VideoRcmdJump>,
-}
-
-/// 推荐视频跳转信息
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(default)]
-pub struct VideoRcmdJump {
-    pub goto: String,
-    pub uri: String,
 }

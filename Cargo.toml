@@ -3,73 +3,84 @@ name = "bili"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-description = "Bilibili API client library and CLI"
+description = "Bilibili API client library"
 readme = "README.md"
 repository = "https://github.com/akirco/bili"
 license = "MIT"
 keywords = ["api", "bilibili", "cli", "danmaku"]
 categories = ["api-bindings", "command-line-utilities"]
 
-# lib.rs is auto-discovered at src/lib.rs under the package name, so no
-# `[lib]` section is needed. The binary lives inside the `cli` module tree;
-# only `path` and `required-features` have to be declared explicitly.
-[[bin]]
-name = "bili"
-path = "src/cli/bin/bili.rs"
-required-features = ["cli"]
-
-[dependencies]
-md5 = "0.8.1"
-reqwest = {
-  version = "0.13.4",
-  features = [
-    "brotli",
-    "deflate",
-    "form",
-    "gzip",
-    "json",
-    "query",
-    "rustls",
-  ]
-}
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-thiserror = "2.0.19"
-tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
-
-# CLI dependencies (only compiled with `cli` feature)
-clap = { version = "4.6.4", features = ["derive"], optional = true }
-clap_complete = { version = "4.6.7", optional = true }
-qrcode = { version = "0.14.1", default-features = false, optional = true }
-
-[dev-dependencies]
-wiremock = "0.6"
-
 [features]
-default = ["action", "audio", "cli", "comment", "danmaku", "fav", "history", "live", "login", "search", "subtitle", "user", "video"]
+default = ["action", "audio", "comment", "danmaku", "fav", "history", "live", "login", "rustls", "search", "subtitle", "user", "video"]
 action = []
 audio = []
-# The CLI is a self-contained unit: argument parsing, dispatch, output and the
-# download engine all live under `src/cli/`, so enabling `cli` pulls in every
-# domain it can drive.
-cli = ["action", "audio", "comment", "danmaku", "dep:clap", "dep:clap_complete", "dep:qrcode", "fav", "history", "live", "login", "search", "subtitle", "user", "video"]
+cli = [
+  "dep:clap",
+  "dep:clap_complete",
+  "dep:qrcode",
+  "action",
+  "audio",
+  "comment",
+  "danmaku",
+  "fav",
+  "history",
+  "live",
+  "login",
+  "search",
+  "subtitle",
+  "user",
+  "video",
+]
 comment = []
-danmaku = []
+# `danmaku` takes `VideoRef` from the video module.
+danmaku = ["video"]
 fav = []
-# `history` embeds video model types (`VideoPage`, `VideoOwner`, ...),
-# so the history feature genuinely depends on the video one.
+# `history` shares `VideoPage` / `VideoOwner` / `VideoStat` with the video domain.
 history = ["video"]
 live = []
 login = []
 search = []
-# `subtitle` returns `VideoSubtitle`, which lives in the video models.
-subtitle = ["video"]
+# `subtitle` owns `VideoSubtitle`; `video` re-exports it because `VideoInfo`
+# embeds the subtitle list.
+subtitle = []
 user = []
-video = []
+video = ["subtitle"]
+
+native-tls = ["reqwest/native-tls"]
+native-tls-vendored = ["reqwest/native-tls-vendored"]
+# TLS backend selection. `reqwest` has `default-features = false`; enable
+# exactly one of these (or none, if you only talk plain HTTP). Cargo features
+# are additive, so another dependency can still force a backend on.
+rustls = ["dep:rustls", "reqwest/rustls-no-provider"]
+rustls-no-provider = ["reqwest/rustls-no-provider"]
+
+# The `bili` binary is optional: `cargo install --path . --features cli`.
+# Library consumers keep clap / qrcode out of their dependency graph.
+[[bin]]
+name = "bili"
+path = "src/cli/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+base64 = "0.22.1"
+clap = { version = "4.6.4", features = ["derive"], optional = true }
+clap_complete = { version = "4.6.7", optional = true }
+hmac = "0.12.1"
+md5 = "0.8.1"
+qrcode = { version = "0.14.1", default-features = false, optional = true }
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["brotli", "charset", "deflate", "form", "gzip", "http2", "json", "query", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+wiremock = "0.6"
 
 [lints.clippy]
-# Public API docs already describe parameters/endpoints; error sections are
-# intentionally waived to avoid boilerplate on every wrapper method.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 pedantic = { level = "warn", priority = -1 }
@@ -77,9 +88,6 @@ pedantic = { level = "warn", priority = -1 }
 [lints.rust]
 unsafe_code = "forbid"
 
-# The release profile below is applied when this package is built as the root
-# (e.g. `cargo install`). `panic = "abort"` only affects the shipped binary;
-# it is ignored when the crate is consumed as a dependency.
 [profile.release]
 opt-level = "s"
 strip = true

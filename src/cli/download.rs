@@ -13,7 +13,8 @@ pub use ffmpeg::{cleanup_files, ensure_ffmpeg, ffmpeg_merge};
 pub use filename::{MAX_FILENAME_BYTES, sanitize_filename};
 
 use crate::BiliClient;
-use crate::video::{DashVideoItem, VideoPage};
+use crate::video::VideoRef;
+use crate::video::{DashVideoItem, PlayurlRequest, VideoPage};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
@@ -99,18 +100,20 @@ pub struct DownloadOptions {
 /// # Errors
 ///
 /// [`DownloadError::NoSuchPage`] when `page` is not part of the video, plus any
-/// error from [`VideoClient::resolve_ids`].
+/// error from [`crate::video::VideoClient::resolve_for_page`].
 pub async fn resolve_for_page(
     client: &BiliClient,
     bvid: &str,
     page: Option<i64>,
 ) -> Result<(i64, i64), DownloadError> {
-    let ids = client.video().resolve_ids(bvid).await?;
-    let cid = match page {
-        Some(p) => ids.cid_of_page(p).ok_or(DownloadError::NoSuchPage(p))?,
-        None => ids.cid,
-    };
-    Ok((ids.aid, cid))
+    client
+        .video()
+        .resolve_for_page(bvid, page)
+        .await
+        .map_err(|e| match e {
+            crate::BiliError::NoSuchPage(p) => DownloadError::NoSuchPage(p),
+            other => DownloadError::Bili(other),
+        })
 }
 
 /// Pick the requested quality, or the highest-bandwidth stream.
@@ -166,7 +169,7 @@ pub async fn handle_download(
     options: DownloadOptions,
     client: &BiliClient,
 ) -> Result<serde_json::Value, DownloadError> {
-    let info_resp = client.video().info(None, Some(bvid)).await?;
+    let info_resp = client.video().info(VideoRef::Bvid(bvid)).await?;
     let info = info_resp.data.ok_or(DownloadError::MissingVideoInfo)?;
     let title = &info.title;
     let total_pages = info.pages.len();
@@ -192,14 +195,13 @@ pub async fn handle_download(
         let fnval = if options.fourk { 16 | 128 } else { 16 };
         let url_resp = client
             .video()
-            .playurl(
-                None,
-                Some(bvid),
+            .playurl(PlayurlRequest {
+                video: VideoRef::Bvid(bvid),
                 cid,
-                options.qn,
-                Some(fnval),
-                options.fourk.then_some(1),
-            )
+                qn: options.qn,
+                fnval: Some(fnval),
+                fourk: options.fourk.then_some(1),
+            })
             .await?;
         let url_data = url_resp.data.ok_or(DownloadError::MissingPlayUrl)?;
 
