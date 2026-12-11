@@ -72,7 +72,7 @@ jobs:
         run: cargo check --workspace --all-targets --all-features
 
   tls:
-    name: tls: ${{ matrix.tls }}
+    name: "tls: ${{ matrix.tls }}"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -93,7 +93,7 @@ jobs:
         run: cargo check -p bili --no-default-features --features "video,${{ matrix.tls }}"
 
   features:
-    name: feature: ${{ matrix.feature }}
+    name: "feature: ${{ matrix.feature }}"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
