@@ -76,7 +76,6 @@ fn load_from_disk(path: &Path) -> HashMap<CookieKey, CookieEntry> {
 }
 
 impl CookieStore {
-
     /// Whether the user is logged in (has a non-expired SESSDATA cookie).
     #[must_use]
     pub fn is_logged_in(&self) -> bool {
