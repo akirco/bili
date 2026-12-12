@@ -66,6 +66,8 @@ pub mod cli;
 pub mod comment;
 #[cfg(feature = "danmaku")]
 pub mod danmaku;
+#[cfg(feature = "dynamic")]
+pub mod dynamic;
 #[cfg(feature = "fav")]
 pub mod fav;
 #[cfg(feature = "history")]
@@ -74,6 +76,8 @@ pub mod history;
 pub mod live;
 #[cfg(feature = "login")]
 pub mod login;
+#[cfg(feature = "message")]
+pub mod message;
 #[cfg(feature = "search")]
 pub mod search;
 #[cfg(feature = "subtitle")]

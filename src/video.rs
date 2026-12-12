@@ -588,44 +588,45 @@ pub type VideoRecommendResult = Vec<VideoRecommendItem>;
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct VideoUrlResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub v_voucher: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub from: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub result: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub quality: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub format: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub timelength: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub accept_format: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub accept_description: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub accept_quality: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub video_codecid: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub seek_param: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub seek_type: String,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub durl: Vec<VideoUrlItem>,
     #[serde(default)]
     pub dash: Option<DashStream>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub support_formats: Vec<SupportFormat>,
     #[serde(default)]
     pub high_format: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub last_play_time: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub last_play_cid: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub cur_language: String,
 }
 
@@ -639,6 +640,7 @@ pub struct SupportFormat {
     pub new_description: String,
     pub display_desc: String,
     pub superscript: String,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub codecs: Vec<String>,
 }
 
@@ -646,9 +648,13 @@ pub struct SupportFormat {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DashStream {
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub duration: i64,
+    #[serde(default)]
     pub min_buffer_time: f64,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub video: Vec<DashVideoItem>,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub audio: Vec<DashAudioItem>,
     #[serde(default)]
     pub dolby: Option<DashDolby>,
@@ -659,16 +665,25 @@ pub struct DashStream {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct DashVideoItem {
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub id: i64,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub base_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub backup_url: Vec<String>,
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub bandwidth: i64,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub mime_type: String,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub codecs: String,
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub width: i64,
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub height: i64,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub frame_rate: String,
+    #[serde(default, deserialize_with = "crate::serde_util::string_or_number")]
     pub codecid: i64,
 }
 

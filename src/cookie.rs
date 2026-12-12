@@ -275,7 +275,7 @@ mod tests {
             Some("SESSDATA=secret")
         );
         let entry = store
-            .cookies
+            .map()
             .values()
             .find(|cookie| cookie.name == "SESSDATA")
             .unwrap();
@@ -401,7 +401,7 @@ mod tests {
         let path = temp_cookie_path();
         let mut store = CookieStore::new(path.clone());
         store.set_from_cookie_string("SESSDATA=a; DedeUserID__ckMd5=b; sid=c; noequal");
-        let names: Vec<&str> = store.cookies.values().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = store.map().values().map(|c| c.name.as_str()).collect();
         assert!(names.contains(&"SESSDATA"));
         assert!(names.contains(&"DedeUserID__ckMd5"));
         assert!(names.contains(&"sid"));
@@ -418,7 +418,7 @@ mod tests {
         )
         .unwrap();
         store.set_from_url(&url);
-        let names: Vec<&str> = store.cookies.values().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = store.map().values().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["SESSDATA"]);
         drop(store);
         let _ = std::fs::remove_file(path);

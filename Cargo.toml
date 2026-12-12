@@ -11,7 +11,7 @@ keywords = ["api", "bilibili", "cli", "danmaku"]
 categories = ["api-bindings", "command-line-utilities"]
 
 [features]
-default = ["action", "audio", "comment", "danmaku", "fav", "history", "live", "login", "rustls", "search", "subtitle", "user", "video"]
+default = ["action", "audio", "comment", "danmaku", "dynamic", "fav", "history", "live", "login", "message", "rustls", "search", "subtitle", "user", "video"]
 action = []
 audio = []
 cli = [
@@ -22,10 +22,12 @@ cli = [
   "audio",
   "comment",
   "danmaku",
+  "dynamic",
   "fav",
   "history",
   "live",
   "login",
+  "message",
   "search",
   "subtitle",
   "user",
@@ -34,11 +36,13 @@ cli = [
 comment = []
 # `danmaku` takes `VideoRef` from the video module.
 danmaku = ["video"]
+dynamic = []
 fav = []
 # `history` shares `VideoPage` / `VideoOwner` / `VideoStat` with the video domain.
 history = ["video"]
 live = []
 login = []
+message = []
 search = []
 # `subtitle` owns `VideoSubtitle`; `video` re-exports it because `VideoInfo`
 # embeds the subtitle list.

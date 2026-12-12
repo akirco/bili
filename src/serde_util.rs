@@ -15,7 +15,8 @@
     feature = "comment",
     feature = "fav",
     feature = "live",
-    feature = "user"
+    feature = "user",
+    feature = "video"
 ))]
 pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where

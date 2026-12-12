@@ -147,6 +147,18 @@ impl BiliClient {
     pub fn live(&self) -> crate::live::LiveClient {
         crate::live::LiveClient::new(self.inner.clone())
     }
+
+    #[cfg(feature = "dynamic")]
+    #[must_use]
+    pub fn dynamic(&self) -> crate::dynamic::DynamicClient {
+        crate::dynamic::DynamicClient::new(self.inner.clone())
+    }
+
+    #[cfg(feature = "message")]
+    #[must_use]
+    pub fn message(&self) -> crate::message::MessageClient {
+        crate::message::MessageClient::new(self.inner.clone())
+    }
 }
 
 /// Public transport entry points, delegating to the shared `ApiTransport`.

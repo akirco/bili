@@ -160,6 +160,11 @@ impl BiliClientBuilder {
         // own client with only a read timeout.
         let download_http = ReqwestClientBuilder::new()
             .default_headers(headers)
+            // The CDN answers a Range request with a 302 to another host, and
+            // that host rejects a request whose Referer is the CDN itself:
+            // keep the site referer we set instead of letting reqwest rewrite
+            // it to the previous URL on redirect.
+            .referer(false)
             .connect_timeout(self.connect_timeout)
             .read_timeout(Duration::from_secs(60))
             .build()?;

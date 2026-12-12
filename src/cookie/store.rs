@@ -7,8 +7,8 @@ use super::entry::{
 use super::persist::{CookieCollection, Persisted, persist_to_disk};
 use reqwest::header::HeaderValue;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -16,9 +16,10 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Bilibili cookie store — persists auth cookies to disk,
 /// auto-exports Set-Cookie from responses.
 pub struct CookieStore {
-    pub(super) cookies: HashMap<CookieKey, CookieEntry>,
+    /// Read from disk on first use: building a client must not touch the
+    /// cookie file, so an app that never needs an account never opens it.
+    cookies: OnceLock<HashMap<CookieKey, CookieEntry>>,
     path: PathBuf,
-    csrf: String,
     last_save: Instant,
     dirty: bool,
 }
@@ -26,44 +27,55 @@ pub struct CookieStore {
 impl CookieStore {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        let persisted = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Persisted>(&s).ok())
-            .unwrap_or_default();
-
-        let mut cookies: HashMap<CookieKey, CookieEntry> = HashMap::new();
-        match persisted.cookies {
-            CookieCollection::Legacy(map) => {
-                for (name, cookie) in map {
-                    let entry = cookie.into_entry(name);
-                    cookies.insert(CookieKey::from_entry(&entry), entry);
-                }
-            }
-            CookieCollection::List(list) => {
-                for persisted in list {
-                    let entry: CookieEntry = persisted.into();
-                    cookies.insert(CookieKey::from_entry(&entry), entry);
-                }
-            }
-        }
-        let before = cookies.len();
-        cookies.retain(|_, cookie| !cookie.is_expired());
-        let dirty = cookies.len() != before;
-
-        let csrf = cookies
-            .values()
-            .find(|cookie| cookie.name == "bili_jct" && !cookie.is_expired())
-            .map(|cookie| cookie.value.clone())
-            .unwrap_or_default();
-
         Self {
-            cookies,
+            cookies: OnceLock::new(),
             path,
-            csrf,
             last_save: Instant::now(),
-            dirty,
+            dirty: false,
         }
     }
+
+    /// The cookie jar, loaded from disk the first time it is asked for.
+    pub(super) fn map(&self) -> &HashMap<CookieKey, CookieEntry> {
+        self.cookies.get_or_init(|| load_from_disk(&self.path))
+    }
+
+    fn map_mut(&mut self) -> &mut HashMap<CookieKey, CookieEntry> {
+        let path = self.path.clone();
+        self.cookies.get_or_init(|| load_from_disk(&path));
+        self.cookies
+            .get_mut()
+            .expect("the cookie map is initialized just above")
+    }
+}
+
+/// Read the persisted cookie jar, dropping the entries that already expired.
+fn load_from_disk(path: &Path) -> HashMap<CookieKey, CookieEntry> {
+    let persisted = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Persisted>(&s).ok())
+        .unwrap_or_default();
+
+    let mut cookies: HashMap<CookieKey, CookieEntry> = HashMap::new();
+    match persisted.cookies {
+        CookieCollection::Legacy(map) => {
+            for (name, cookie) in map {
+                let entry = cookie.into_entry(name);
+                cookies.insert(CookieKey::from_entry(&entry), entry);
+            }
+        }
+        CookieCollection::List(list) => {
+            for persisted in list {
+                let entry: CookieEntry = persisted.into();
+                cookies.insert(CookieKey::from_entry(&entry), entry);
+            }
+        }
+    }
+    cookies.retain(|_, cookie| !cookie.is_expired());
+    cookies
+}
+
+impl CookieStore {
 
     /// Whether the user is logged in (has a non-expired SESSDATA cookie).
     #[must_use]
@@ -84,7 +96,7 @@ impl CookieStore {
     /// scoping.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.cookies
+        self.map()
             .values()
             .find(|cookie| cookie.name == key && !cookie.is_expired())
             .map(|cookie| cookie.value.as_str())
@@ -110,7 +122,10 @@ impl CookieStore {
     /// CSRF token (from `bili_jct` cookie).
     #[must_use]
     pub fn csrf_token(&self) -> &str {
-        if self.has("bili_jct") { &self.csrf } else { "" }
+        self.map()
+            .values()
+            .find(|cookie| cookie.name == "bili_jct" && !cookie.is_expired())
+            .map_or("", |cookie| cookie.value.as_str())
     }
 
     /// Build Cookie header value for requests, ignoring any host/path scope.
@@ -140,7 +155,7 @@ impl CookieStore {
         F: Fn(&CookieEntry) -> bool,
     {
         let mut entries: Vec<(&str, &str, usize)> = self
-            .cookies
+            .map()
             .values()
             .filter(|cookie| !cookie.is_expired() && include(cookie))
             .map(|cookie| {
@@ -222,15 +237,6 @@ impl CookieStore {
             };
             changed |= self.insert(entry);
         }
-        if let Some(jct) = self
-            .cookies
-            .values()
-            .find(|cookie| cookie.name == "bili_jct" && !cookie.is_expired())
-            && self.csrf != jct.value
-        {
-            self.csrf = jct.value.clone();
-            changed = true;
-        }
         if changed {
             self.dirty = true;
             self.flush_if_stale();
@@ -239,7 +245,8 @@ impl CookieStore {
 
     fn insert(&mut self, entry: CookieEntry) -> bool {
         let key = CookieKey::from_entry(&entry);
-        let unchanged = self.cookies.get(&key).is_some_and(|existing| {
+        let map = self.map_mut();
+        let unchanged = map.get(&key).is_some_and(|existing| {
             existing.value == entry.value
                 && existing.domain == entry.domain
                 && existing.path == entry.path
@@ -251,7 +258,7 @@ impl CookieStore {
         if unchanged {
             return false;
         }
-        self.cookies.insert(key, entry);
+        map.insert(key, entry);
         true
     }
 
@@ -260,8 +267,8 @@ impl CookieStore {
     /// Returns whether anything was removed. A cookie whose `Domain` is unknown
     /// (`None`, a legacy/global entry) matches any requested domain.
     fn remove_matching(&mut self, name: &str, domain: Option<&str>, path: &str) -> bool {
-        let key = self
-            .cookies
+        let map = self.map_mut();
+        let key = map
             .iter()
             .find(|(_, entry)| {
                 let domain_matches = entry.domain.is_none()
@@ -274,7 +281,7 @@ impl CookieStore {
             .map(|(key, _)| key.clone());
         match key {
             Some(key) => {
-                self.cookies.remove(&key);
+                map.remove(&key);
                 true
             }
             None => false,
@@ -379,15 +386,6 @@ impl CookieStore {
             changed |= self.insert(entry);
         }
 
-        if let Some(jct) = self
-            .cookies
-            .values()
-            .find(|cookie| cookie.name == "bili_jct" && !cookie.is_expired())
-            && self.csrf != jct.value
-        {
-            self.csrf = jct.value.clone();
-            changed = true;
-        }
         if changed {
             self.dirty = true;
             self.flush_if_stale();
@@ -404,8 +402,10 @@ impl CookieStore {
     /// leave a half-written cookie jar. On Unix the file is created with mode
     /// `0600` from the start.
     pub fn flush(&mut self) {
-        self.cookies.retain(|_, cookie| !cookie.is_expired());
-        if persist_to_disk(&self.path, &self.cookies).is_ok() {
+        let path = self.path.clone();
+        let cookies = self.map_mut();
+        cookies.retain(|_, cookie| !cookie.is_expired());
+        if persist_to_disk(&path, cookies).is_ok() {
             self.dirty = false;
             self.last_save = Instant::now();
         }
