@@ -205,6 +205,21 @@ impl UserClient {
             .await
     }
 
+    /// The current user's relation to another user
+    ///
+    /// `GET https://api.bilibili.com/x/relation`
+    ///
+    /// - `mid`: target user mid
+    ///
+    /// The answer is the current user's own state, so a signed-in client is
+    /// needed to learn whether it follows `mid`.
+    pub async fn relation(&self, mid: i64) -> Result<BiliResponse<Relation>, BiliError> {
+        let params = Params::new().push_val("fid", mid);
+        self.client
+            .get("https://api.bilibili.com/x/relation", params)
+            .await
+    }
+
     /// Query a user's following details
     ///
     /// `GET https://api.bilibili.com/x/relation/followings`
@@ -602,6 +617,34 @@ pub struct UserVideoListResult {
 #[serde(default)]
 pub struct BatchModifyResult {
     pub failed_fids: Vec<i64>,
+}
+
+/// The current user's relation to another user, from `x/relation`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct Relation {
+    pub mid: Mid,
+    /// 0: not following, 2: following, 6: mutual, 128: blocked.
+    pub attribute: i64,
+    pub mtime: i64,
+    pub tag: Option<Vec<i64>>,
+    /// 1 when the user is a special follow.
+    pub special: i64,
+}
+
+impl Relation {
+    /// Whether the current user follows the other user, mutual included.
+    #[must_use]
+    pub fn is_following(&self) -> bool {
+        matches!(self.attribute, 2 | 6)
+    }
+
+    /// Whether the two users follow each other.
+    #[must_use]
+    pub fn is_mutual(&self) -> bool {
+        self.attribute == 6
+    }
 }
 
 #[non_exhaustive]
