@@ -91,6 +91,32 @@ impl HistoryClient {
             .await
     }
 
+    /// Report watch progress for a video.
+    ///
+    /// `POST https://api.bilibili.com/x/v2/history/report`
+    ///
+    /// - `aid`: video avid
+    /// - `cid`: video cid (selects the part)
+    /// - `progress`: seconds watched
+    pub async fn report(
+        &self,
+        aid: i64,
+        cid: i64,
+        progress: i64,
+    ) -> Result<BiliResponse<EmptyData>, BiliError> {
+        let csrf = self.client.csrf()?;
+        let form = FormBuilder::new()
+            .push_val("aid", aid)
+            .push_val("cid", cid)
+            .push_val("progress", progress)
+            .push("platform", "android")
+            .csrf(csrf)
+            .build();
+        self.client
+            .post("https://api.bilibili.com/x/v2/history/report", &form)
+            .await
+    }
+
     /// Get the watch later list
     ///
     /// `GET https://api.bilibili.com/x/v2/history/toview`
