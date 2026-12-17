@@ -247,6 +247,33 @@ impl UserClient {
             .get("https://api.bilibili.com/x/relation/followings", params)
             .await
     }
+
+    /// Query a user's followers, newest first.
+    ///
+    /// `GET https://api.bilibili.com/x/relation/followers`
+    ///
+    /// - `vmid`: target user mid
+    /// - `pn`: page number (default 1)
+    /// - `ps`: number of items per page (default 50)
+    pub async fn followers(
+        &self,
+        vmid: i64,
+        pn: Option<i64>,
+        ps: Option<i64>,
+    ) -> Result<BiliResponse<RelationFollowerResult>, BiliError> {
+        let mut params = Params::new()
+            .push_val("vmid", vmid)
+            .push("order", "desc");
+        if let Some(p) = pn {
+            params = params.push_val("pn", p);
+        }
+        if let Some(p) = ps {
+            params = params.push_val("ps", p);
+        }
+        self.client
+            .get("https://api.bilibili.com/x/relation/followers", params)
+            .await
+    }
 }
 
 #[non_exhaustive]
@@ -672,6 +699,16 @@ pub struct RelationFollowingItem {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct RelationFollowingResult {
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub list: Vec<RelationFollowingItem>,
+    pub re_version: i64,
+    pub total: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct RelationFollowerResult {
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub list: Vec<RelationFollowingItem>,
     pub re_version: i64,
