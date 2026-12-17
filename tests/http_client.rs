@@ -42,6 +42,24 @@ impl Respond for Flaky {
     }
 }
 
+/// Responds with `failures` HTTP 412s, then a JSON success body.
+struct Flaky412 {
+    calls: Arc<AtomicUsize>,
+    failures: usize,
+    body: serde_json::Value,
+}
+
+impl Respond for Flaky412 {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.failures {
+            ResponseTemplate::new(412).set_body_string("<html>blocked</html>")
+        } else {
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+}
+
 /// Counts calls and always returns HTTP 500.
 struct Always500 {
     calls: Arc<AtomicUsize>,
@@ -125,6 +143,39 @@ async fn post_is_not_retried() {
 
     assert!(matches!(err, BiliError::Http(_)));
     assert_eq!(calls.load(Ordering::SeqCst), 1, "POST must not be retried");
+
+    drop(client);
+    let _ = std::fs::remove_file(cookie_path);
+}
+
+#[tokio::test]
+async fn get_retries_http_412_rate_limits() {
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/rate-limited"))
+        .respond_with(Flaky412 {
+            calls: calls.clone(),
+            failures: 1,
+            body: serde_json::json!({
+                "code": 0,
+                "message": "OK",
+                "ttl": 1,
+                "data": {"has_more": true}
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    let cookie_path = temp_cookie_path();
+    let client = test_client(&cookie_path);
+    let url = format!("{}/rate-limited", server.uri());
+    let resp = client
+        .get::<RetryProbe>(&url, Params::new())
+        .await
+        .expect("412 should be retried");
+    assert!(resp.data.expect("data").has_more);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     drop(client);
     let _ = std::fs::remove_file(cookie_path);

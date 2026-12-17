@@ -168,6 +168,7 @@ impl ApiTransport {
         let parsed = reqwest::Url::parse(url).map_err(|e| BiliError::Parse(e.to_string()))?;
         let max_attempts: u32 = if retryable { 3 } else { 1 };
         let mut delay = Duration::from_millis(100);
+        let mut rate_limit_delay = Duration::from_secs(1);
         for attempt in 0..max_attempts {
             let req = apply_endpoint_headers(self.with_cookie(build(), &parsed)?, &parsed);
             match req.send().await {
@@ -181,11 +182,19 @@ impl ApiTransport {
                         }
                     }
                     let status = resp.status();
-                    let transient = status.is_server_error()
+                    let rate_limited = status == reqwest::StatusCode::PRECONDITION_FAILED
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                    let transient = status.is_server_error() || rate_limited;
                     if transient && retryable && attempt + 1 < max_attempts {
-                        tokio::time::sleep(delay).await;
-                        delay *= 2;
+                        // 412/429 are Bilibili risk-control throttles and need
+                        // a real backoff; 5xx recovers quickly.
+                        if rate_limited {
+                            tokio::time::sleep(rate_limit_delay).await;
+                            rate_limit_delay *= 2;
+                        } else {
+                            tokio::time::sleep(delay).await;
+                            delay *= 2;
+                        }
                         continue;
                     }
                     // A cross-site redirect is stopped by the redirect policy;
