@@ -9,12 +9,14 @@
 /// #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
 /// pub tags: Vec<String>,
 /// ```
-// Only `comment`, `fav`, `live` and `user` have fields that need this; gate on
-// the same set so a lean build does not warn about an unused helper.
+// Only `comment`, `fav`, `live`, `message`, `user` and `video` have fields
+// that need this; gate on the same set so a lean build does not warn about an
+// unused helper.
 #[cfg(any(
     feature = "comment",
     feature = "fav",
     feature = "live",
+    feature = "message",
     feature = "user",
     feature = "video"
 ))]

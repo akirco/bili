@@ -23,7 +23,7 @@ impl MessageClient {
         let params = Params::new()
             .push_val("session_type", 1)
             .push_val("group_1", 0)
-            .push_val("page_size", page_size.unwrap_or(20));
+            .push_val("page_size", page_size.unwrap_or(30));
         self.client
             .get(
                 "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions",
@@ -84,10 +84,7 @@ impl MessageClient {
     /// Notifications for replies to the current user's comments.
     ///
     /// `GET https://api.bilibili.com/x/msgfeed/reply`
-    pub async fn replies(
-        &self,
-        ps: Option<i64>,
-    ) -> Result<BiliResponse<ReplyFeed>, BiliError> {
+    pub async fn replies(&self, ps: Option<i64>) -> Result<BiliResponse<ReplyFeed>, BiliError> {
         let params = Params::new()
             .push("platform", "web")
             .push_val("build", 0)
@@ -115,10 +112,7 @@ impl MessageClient {
     /// Notifications for likes the current user received.
     ///
     /// `GET https://api.bilibili.com/x/msgfeed/like`
-    pub async fn likes(
-        &self,
-        ps: Option<i64>,
-    ) -> Result<BiliResponse<LikeFeed>, BiliError> {
+    pub async fn likes(&self, ps: Option<i64>) -> Result<BiliResponse<LikeFeed>, BiliError> {
         let params = Params::new()
             .push("platform", "web")
             .push_val("build", 0)
@@ -134,6 +128,7 @@ impl MessageClient {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct SessionListResult {
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub session_list: Vec<Session>,
     pub has_more: i64,
 }
@@ -173,6 +168,7 @@ pub struct SessionAccount {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct MessageListResult {
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub messages: Vec<Message>,
     pub has_more: i64,
 }

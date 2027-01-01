@@ -15,6 +15,7 @@
     feature = "comment",
     feature = "fav",
     feature = "history",
+    feature = "message",
     feature = "search",
     feature = "user",
     feature = "video"
@@ -24,6 +25,7 @@ use bili::audio::AudioStreamUrl;
 use bili::comment::CommentListWbi;
 use bili::fav::{FavFolderInfo, FavResourceListResult};
 use bili::history::HistoryResult;
+use bili::message::{MessageListResult, SessionListResult};
 use bili::search::{SearchResultItem, SearchTypeResult, SearchUserResVideo, SearchVideo};
 use bili::user::{UserInfo, UserStat, UserVideoListResult};
 use bili::video::VideoRecommendItem;
@@ -651,6 +653,18 @@ fn comment_member_mid_accepts_string_or_number() {
     let member: bili::comment::CommentMember =
         serde_json::from_str(r##"{"mid": "12345", "uname": "UP"}"##).expect("string mid");
     assert_eq!(member.mid, 12_345);
+}
+
+#[test]
+fn message_results_tolerate_null_lists() {
+    let sessions: SessionListResult =
+        serde_json::from_str(r##"{"session_list":null,"has_more":0}"##)
+            .expect("null session_list should be treated as empty");
+    assert!(sessions.session_list.is_empty());
+
+    let messages: MessageListResult = serde_json::from_str(r##"{"messages":null,"has_more":0}"##)
+        .expect("null messages should be treated as empty");
+    assert!(messages.messages.is_empty());
 }
 
 #[test]
